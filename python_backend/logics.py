@@ -9,6 +9,7 @@ from ultralytics import YOLO
 
 import operator_db
 import unit_count_db
+import videomae_service
 from box_counter import PickCounter
 from config_utils import (
     CONFIG,
@@ -300,6 +301,14 @@ class FrameLogic:
         self.state = {}
         self.raw = []
 
+        # ---- VideoMAE action model: a second opinion for ACTIVE / IDLE (optional: config.json -> "videomae") ----
+        # None when it is switched off or could not start: then nothing below changes.
+        self.vm = videomae_service.attach(
+            camera_id,
+            always_active_ops=[oid for oid, o in self.ops.items() if o["logic_name"] == "always_active"],
+            fps_source=lambda: (self.tracker.frame_idx, self.tracker.fps),
+        )
+
     # ---------------- main entry ----------------
 
     def process(self, frame, tracks=None):
@@ -318,6 +327,10 @@ class FrameLogic:
         for p in persons:
             o = self.ops[p["op"]]
             o["logic"](p, ctx, o)
+
+        if self.vm is not None:
+            self.vm.observe(frame, persons, now)  # clean crops: before anything is drawn on the frame
+            self.vm.fuse(persons, now)            # ACTIVE if your logic OR VideoMAE says active; AWAY untouched
 
         self._update_operators(persons, now)
         self._count_units(now)
@@ -885,6 +898,8 @@ class FrameLogic:
             cv2.rectangle(frame, (x1, top), (x1 + tw + 20, top + th + 24), color, -1)
             cv2.putText(frame, label, (x1 + 10, top + th + 8),
                         FONT, 1.2, (0, 0, 0), 3)
+            if p.get("vm_text"):
+                cv2.putText(frame, p["vm_text"], (x1 + 10, top + th + 56), FONT, 0.9, (255, 255, 255), 2)
 
             if p["kxy"] is not None:
                 dot = COLOR_NO_POSE if not p["pose_ok"] else (

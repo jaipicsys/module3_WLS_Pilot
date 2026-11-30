@@ -79,6 +79,30 @@
     "wrist_box_classes": ["box_with_towel", "Closed_Box"],
     "wrist_box_conf": 0.3
   },
+  "videomae": {
+    "_note": "VideoMAE action model as a second opinion for ACTIVE/IDLE. enabled=false keeps everything exactly as before. Use mode 'shadow' first (logs only), then 'fuse'. The 'preprocessing' values below must match how the model was trained (person_lib.py / common.py).",
+    "enabled": true,
+    "mode": "shadow",
+    "model": "models/person_multi_full_ts_cuda.pt",
+    "device": "auto",
+    "classes": null,
+    "idle_classes": ["background"],
+    "idle_indices": [0],
+    "active_threshold": 0.5,
+    "frames": null,
+    "size": null,
+    "layout": "BTCHW",
+    "mean": [0.485, 0.456, 0.406],
+    "std": [0.229, 0.224, 0.225],
+    "expand": 1.2,
+    "square": true,
+    "window_seconds": 2.0,
+    "hop_seconds": 1.0,
+    "max_age_seconds": 3.0,
+    "time_source": "frames",
+    "always_active_uses_videomae": true,
+    "log_timeline": true
+  },
   "lines": {
     "line_1": {
       "line_name": "Line 1",
