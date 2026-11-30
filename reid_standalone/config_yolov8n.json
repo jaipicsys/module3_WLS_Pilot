@@ -1,0 +1,37 @@
+{
+  "_note": "Your config.json tracking block, unchanged except person_model, person_classes and non_operator_classes (YOLOv8n is the COCO person model).",
+  "device": "auto",
+  "models_dir": "models",
+  "tracking": {
+    "person_model": "yolov8n.pt",
+    "reid_model": "/home/pranav/pranav_mishra/module3_WLS_Pilot/python_backend/models/osnet_x1_0_msmt17.pt",
+    "max_ids": 12,
+    "max_insp_ids": 6,
+    "person_classes": [
+      "person"
+    ],
+    "non_operator_classes": [],
+    "show_outside_roi": false,
+    "fps": 13,
+    "bind_seconds": 5,
+    "bind_gap_seconds": 2,
+    "id_grace_seconds": 30,
+    "reset_on_shift_change": true,
+    "print_events": true,
+    "save_crops_every": 30,
+    "save_crops_max_per_id": 1000,
+    "log_segment_minutes": 60,
+    "log_retention_days": 7,
+    "overrides": {
+      "gallery_mode": "frozen",
+      "learn_s": 240,
+      "gallery_size": 60,
+      "confirm_min_conf": 0.5,
+      "swap_strong_margin": 0.25,
+      "swap_votes": 3,
+      "refresh_every_s": 0
+    },
+    "roi_margin_px": 150,
+    "auto_fps": false
+  }
+}
