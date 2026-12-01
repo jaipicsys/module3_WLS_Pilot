@@ -1,5 +1,9 @@
 data/
 data_*/
+*.csv*
+*.json*
+*.log
+*.pt
 cache/
 output/
 vis*/

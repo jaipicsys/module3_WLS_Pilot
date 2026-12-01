@@ -16,11 +16,98 @@ WIN_SEC = 2.0     # each window covers ~2 s of video
 HOP_SEC = 0.5     # a new window every 0.5 s
 MODEL_ID = os.environ.get("VIDEOMAE_ID", "MCG-NJU/videomae-base-finetuned-kinetics")
 
-POS, NEG = "pack_towels", "background"
+POS, NEG = "pack_towels", "background"     # POS = default class; override with --cls
+
+
+def data_dir_for(cls):
+    """pack_towels keeps its original folder 'data'; other classes get 'data_<cls>'."""
+    return "data" if cls == "pack_towels" else f"data_{cls}"
+
+
+def backbone_of(M):
+    """Backbone a saved model was trained with (old models: Kinetics)."""
+    return M.get("backbone", "MCG-NJU/videomae-base-finetuned-kinetics")
+
+
+def model_path_for(cls):
+    return "pack_model.joblib" if cls == "pack_towels" else f"{cls}_model.joblib"
 VIDEO_EXT = (".mp4", ".avi", ".mov", ".mkv")
 
 MEAN = np.array([0.485, 0.456, 0.406], np.float32)
 STD = np.array([0.229, 0.224, 0.225], np.float32)
+
+
+# ---- manifest + operators ---------------------------------------------------
+def find_key(d, key):
+    """Find a key anywhere in nested JSON (so a full app config also works)."""
+    if isinstance(d, dict):
+        if key in d:
+            return d[key]
+        for v in d.values():
+            r = find_key(v, key)
+            if r is not None:
+                return r
+    return None
+
+
+def load_operators(path, enabled_only=True):
+    """operators.json -> {name: roi array}."""
+    import json
+    ops = find_key(json.load(open(path)), "operators")
+    if not ops:
+        raise SystemExit(f"No 'operators' block in {path}")
+    return {n: np.array(o["roi"], np.int32) for n, o in ops.items()
+            if o.get("enabled", True) or not enabled_only}
+
+
+def load_manifest(path):
+    """manifest.csv (columns: split,label,operator,path[,notes]) -> list of dicts.
+    Relative paths are relative to the manifest's folder. Rows whose split starts
+    with '#' are ignored (comment a row out without deleting it)."""
+    import csv
+    base = os.path.dirname(os.path.abspath(path))
+    rows = []
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        for i, r in enumerate(csv.DictReader(f), start=2):
+            r = {(k or "").strip().lower(): (v or "").strip() for k, v in r.items()}
+            if not r.get("path") or r.get("split", "").startswith("#"):
+                continue
+            p = r["path"] if os.path.isabs(r["path"]) else os.path.join(base, r["path"])
+            rows.append({"split": r.get("split", "").lower(), "label": r.get("label", ""),
+                         "operator": r.get("operator", ""), "path": os.path.normpath(p),
+                         "line": i})
+    return rows
+
+
+def check_manifest(rows, ops):
+    """Return (errors, warnings). Errors stop training; warnings are printed."""
+    errors, warns, seen = [], [], {}
+    for r in rows:
+        where = f"line {r['line']}"
+        if r["split"] not in ("train", "val", "test"):
+            errors.append(f"{where}: split must be train, val or test, got '{r['split']}'")
+        if not r["label"]:
+            errors.append(f"{where}: empty label")
+        if r["operator"] not in ops:
+            errors.append(f"{where}: operator '{r['operator']}' not in operators file")
+        if not os.path.isfile(r["path"]):
+            errors.append(f"{where}: file not found: {r['path']}")
+        key = (r["path"], r["operator"])
+        if key in seen:
+            o = seen[key]
+            if o["label"] != r["label"]:
+                errors.append(f"{where}: same clip+operator as line {o['line']} but label "
+                              f"'{r['label']}' vs '{o['label']}'")
+            elif o["split"] == r["split"]:
+                warns.append(f"{where}: duplicate of line {o['line']}")
+        seen.setdefault(key, r)
+    by_path = {}
+    for r in rows:
+        by_path.setdefault(r["path"], set()).add(r["split"])
+    for p, s in by_path.items():
+        if "train" in s and len(s) > 1:
+            warns.append(f"same clip in train AND {'/'.join(sorted(s - {'train'}))} (too optimistic): {p}")
+    return errors, warns
 
 
 def parse_roi(text):
@@ -88,6 +175,7 @@ def iter_windows(path, crop, hop_sec=HOP_SEC):
 class Encoder:
     def __init__(self, model_id=MODEL_ID, device=None):
         from transformers import VideoMAEModel
+        self.model_id = model_id
         self.dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.model = VideoMAEModel.from_pretrained(model_id).to(self.dev).eval()
 
@@ -128,7 +216,11 @@ def video_features(path, enc, crop, batch=8):
 def cached_features(path, enc, crop, cache_dir, tag):
     """Feature extraction with an on-disk cache (re-runs are instant)."""
     os.makedirs(cache_dir, exist_ok=True)
-    key = os.path.join(cache_dir, f"{tag}__{os.path.basename(path)}.npz")
+    import hashlib
+    h = hashlib.md5(os.path.abspath(path).encode()).hexdigest()[:8]   # same name, different folder -> different cache
+    bb = "" if enc.model_id == "MCG-NJU/videomae-base-finetuned-kinetics" else \
+        "_" + hashlib.md5(enc.model_id.encode()).hexdigest()[:6]      # Kinetics keeps old cache names
+    key = os.path.join(cache_dir, f"{tag}{bb}__{os.path.basename(path)}__{h}.npz")
     if os.path.exists(key) and os.path.getmtime(key) > os.path.getmtime(path):
         d = np.load(key)
         return d["t"], d["x"]
@@ -144,12 +236,12 @@ def list_videos(folder):
                   if f.lower().endswith(VIDEO_EXT))
 
 
-def draw_overlay(frame, prob, thr, roi=ROI):
-    """Draw ROI polygon (green = pack_towels, red = not) and the probability."""
+def draw_overlay(frame, prob, thr, roi=ROI, label=POS):
+    """Draw ROI polygon (green = action detected, red = not) and the probability."""
     on = prob is not None and prob >= thr
     col = (0, 200, 0) if on else (0, 0, 255)
     cv2.polylines(frame, [roi], True, col, 3)
-    txt = "--" if prob is None else f"pack_towels {prob:.2f}"
+    txt = "--" if prob is None else f"{label} {prob:.2f}"
     x, y = roi[:, 0].min(), roi[:, 1].min() - 10
     cv2.putText(frame, txt, (int(x), int(max(y, 20))), cv2.FONT_HERSHEY_SIMPLEX, 0.8, col, 2)
     return frame
