@@ -82,7 +82,7 @@
   "videomae": {
     "_note": "VideoMAE action model as a second opinion for ACTIVE/IDLE. enabled=false keeps everything exactly as before. Use mode 'shadow' first (logs only), then 'fuse'. The 'preprocessing' values below must match how the model was trained (person_lib.py / common.py).",
     "enabled": true,
-    "mode": "shadow",
+    "mode": "fuse",
     "model": "models/person_multi_full_ts_cuda.pt",
     "device": "auto",
     "classes": null,

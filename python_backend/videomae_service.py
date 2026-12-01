@@ -7,17 +7,25 @@ How it fits (nothing of your logic is removed)
     copied at once (cheap) and kept for the last few seconds.
   * ONE worker thread (one model on the GPU, shared by all cameras) takes the last `window_seconds` of every person
     about once per `hop_seconds`, runs the model on all of them in one batch, and stores the answer.
-  * FrameLogic then applies the fusion rule (fuse):
-        ACTIVE  if your logic says active  OR  VideoMAE says active
-        IDLE    only if both say idle
-        always_active operators (logic cannot see idle) follow VideoMAE when it has a fresh answer
-        AWAY    is never touched here (it comes from tracking presence)
+  * Re-ID / tracking and your logic always run first (who is there, and what your logic says, with your logic's own 5 s hold).
+    Then the rule is applied (combine), chosen in config "fusion". Your logic keeps its own 5 s hold (its yes/no flips quickly).
+    VideoMAE's idle counts at once (vm_hold_seconds 0, the default); a number makes it wait that long first.
+        "and" (default, your table):  Logic VideoMAE -> Output     ACTIVE only when BOTH say active.
+                                        1      0         0         (VideoMAE can switch your logic's "active" off, but it
+                                        0      1         0          cannot switch "active" on where your logic sees no work)
+                                        1      1         1
+                                        0      0         0
+        "videomae":  the output is VideoMAE's answer (1 0 -> 0, 0 1 -> 1, 1 1 -> 1, 0 0 -> 0)
+        "or":        ACTIVE if your logic OR VideoMAE says active; IDLE only if both say idle;
+                     always_active operators follow VideoMAE.
+    AWAY is never touched here (it comes from tracking presence).
   * No fresh answer, model not loaded, or any error  ->  your logic alone, exactly as before.
 
 mode "shadow": VideoMAE runs and is logged/drawn, but statuses are NOT changed (to check it against ground truth first).
 mode "fuse"  : the rule above is applied.
 Everything is switched on in config.json -> "videomae" ("enabled": false by default).
 """
+import atexit
 import csv
 import os
 import threading
@@ -47,7 +55,9 @@ class VMConfig:
     classes: list = None                    # class names in the model's output order (None = read them from the model)
     idle_classes: list = field(default_factory=lambda: ["background"])
     idle_indices: list = None               # alternative to idle_classes: output positions that mean "idle"
-    active_threshold: float = 0.5           # P(active) = 1 - P(idle classes); active when it is at least this
+    vote: str = "argmax"                    # "argmax": the model's TOP class decides: an idle class = idle, ANY other class = active
+                                            # "p_active": active when 1 - P(idle classes) >= active_threshold (with many classes this can disagree with the top class)
+    active_threshold: float = 0.5           # only used with vote "p_active"
     # ---- what the model is fed (must match how it was trained: see person_lib.py / common.py) ----
     frames: int = None                      # frames per clip (None = read from the model, else 16)
     size: int = None                        # crop size in pixels (None = read from the model, else 224)
@@ -65,7 +75,11 @@ class VMConfig:
     time_source: str = "wall"               # "wall" = real time (live camera); "frames" = frame number / fps (video file replay)
     max_batch: int = 8
     # ---- fusion ----
-    always_active_uses_videomae: bool = True
+    fusion: str = "and"                     # "and": active only if logic AND VideoMAE say active (your table) | "videomae": VideoMAE's answer | "or": either
+    vm_hold_seconds: float = 0.0            # 0 = VideoMAE idle has priority and counts at once (default). A number = VideoMAE must say idle for that long
+                                            # before it counts as idle (during that time the video still shows ACTIVE). Idle to active is always at once.
+                                            # Your logic's own 5 s hold is separate and unchanged.
+    always_active_uses_videomae: bool = True    # OP6/OP7 (always_active) follow VideoMAE; with fusion "or" this is also what makes them follow it
     log_timeline: bool = True
     log_dir: str = "logs"
 
@@ -84,6 +98,12 @@ class VMConfig:
             raise ValueError(f"videomae.mode must be 'shadow' or 'fuse', not '{c.mode}'")
         if c.layout not in ("BTCHW", "BCTHW"):
             raise ValueError(f"videomae.layout must be 'BTCHW' or 'BCTHW', not '{c.layout}'")
+        if c.vm_hold_seconds < 0:
+            raise ValueError("videomae.vm_hold_seconds must be 0 or more")
+        if c.vote not in ("argmax", "p_active"):
+            raise ValueError(f"videomae.vote must be 'argmax' or 'p_active', not '{c.vote}'")
+        if c.fusion not in ("and", "videomae", "or"):
+            raise ValueError(f"videomae.fusion must be 'and', 'videomae' or 'or', not '{c.fusion}'")
         if c.time_source not in ("wall", "frames"):
             raise ValueError("videomae.time_source must be 'wall' or 'frames'")
         return c
@@ -267,11 +287,17 @@ class VideoMAEService:
               f"{[self.classes[i] if self.classes else i for i in self.idle_idx]}")
 
     def stop(self):
+        """Safe to call more than once. Waits (up to 5 s) for a batch that is running on the GPU to finish, so that the thread is gone
+        before Python shuts down (a thread still inside CUDA while the interpreter exits can abort the process)."""
+        self.ok = False                       # camera threads that are still running stop feeding the model
         self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=5)
-        if self._log_fh is not None:
-            self._log_fh.close()
+        t = self._thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=5)
+        with self._log_lock:
+            if self._log_fh is not None:
+                self._log_fh.close()
+                self._log_fh = None
 
     # -- called from the camera threads --
     def push(self, camera, key, ts, frame, box):
@@ -349,7 +375,7 @@ class VideoMAEService:
 
     # -- the timeline log (one row per new answer, written from FrameLogic.fuse) --
     def log_row(self, row):
-        if not self.cfg.log_timeline or self._log_path is None:
+        if not self.cfg.log_timeline or self._log_path is None or not self.ok:
             return
         with self._log_lock:
             if self._log_fh is None:
@@ -367,13 +393,14 @@ class VideoMAEService:
 
 # ----------------------------------------------------------------------------- what FrameLogic uses
 class VMHandle:
-    """One per camera. observe() = copy crops; fuse() = apply the rule to the persons list of FrameLogic."""
+    """One per camera. observe() copies crops, fuse() collects the latest VideoMAE answers, combine() applies the rule."""
 
     def __init__(self, service, camera_id, always_active_ops, fps_source=None):
         self.svc, self.camera, self.cfg = service, camera_id, service.cfg
         self.always_active_ops = set(always_active_ops)
         self.fps_source = fps_source or (lambda: None)         # returns (frame_idx, fps) for time_source "frames"
         self.mode = self.cfg.mode
+        self._last_active = {}                                 # person -> stream time of VideoMAE's last "active" answer
 
     def _time(self, now):
         if self.cfg.time_source == "frames":
@@ -391,29 +418,64 @@ class VMHandle:
             self.svc.push(self.camera, p["key"], ts, frame, p["box"])
 
     def fuse(self, persons, now):
+        """Collect the latest FRESH VideoMAE answer of every person: p["vm"] = "active" | "idle" | None (no fresh answer).
+        Changes no status. The rule is applied by combine(), after your logic's own hold time."""
         ts = self._time(now)
-        svc, thr = self.svc, self.cfg.active_threshold
+        thr = self.cfg.active_threshold
         for p in persons:
-            logic = bool(p["working"])
-            p["vm"], p["vm_text"] = None, None
-            r = svc.result(self.camera, p["key"], ts)
+            r = self.svc.result(self.camera, p["key"], ts)
+            p["vm_r"], p["vm_ts"], p["vm_text"] = r, ts, None
             if r is None:
-                continue
-            vote = "active" if r["p_active"] >= thr else "idle"
-            p["vm"] = vote
-            p["vm_text"] = f"VM {vote} {r['p_active']:.2f} ({svc.class_name(r['top'])})"
-            fused = logic
-            if self.mode == "fuse":
-                if vote == "active":
-                    fused = True
+                p["vm"] = None
+            elif self.cfg.vote == "argmax":
+                p["vm"] = "idle" if r["top"] in self.svc.idle_idx else "active"        # the model's choice: idle class = idle, any other class = active
+            else:
+                p["vm"] = "active" if r["p_active"] >= thr else "idle"
+
+    def decides(self, p):
+        """True when VideoMAE has a fresh answer, the mode is 'fuse' AND VideoMAE has no hold (vm_hold_seconds 0): then a person who
+        has just appeared does not wait. With a hold (the default 5 s) the usual waiting time stays."""
+        return self.mode == "fuse" and p.get("vm") is not None and self.cfg.vm_hold_seconds <= 0
+
+    def combine(self, p, logic_active, now):
+        """logic_active = what your logic says (your logic's own hold time already applied: that smoothing is yours and stays).
+        Returns whether the operator is active. VideoMAE has no hold time of its own: when it says idle, the result is idle at once.
+        No fresh VideoMAE answer, or mode 'shadow': the result is logic_active, exactly as before."""
+        vote = p.get("vm")
+        if vote is None:
+            return logic_active
+        # VideoMAE's own hold: an "active" answer counts for vm_hold_seconds, so it must say idle for that long before it counts as idle
+        ts, held, hold_left = p["vm_ts"], False, 0.0
+        if vote == "active":
+            self._last_active[p["key"]] = ts
+        elif self.cfg.vm_hold_seconds > 0 and p["key"] in self._last_active:
+            since = ts - self._last_active[p["key"]]
+            held = since <= self.cfg.vm_hold_seconds                          # the same rule as your logic's hold: active up to and including the hold time
+            hold_left = self.cfg.vm_hold_seconds - since
+        vm_active = vote == "active" or held
+        result = logic_active
+        if self.mode == "fuse":
+            f = self.cfg.fusion
+            if p["op"] in self.always_active_ops and self.cfg.always_active_uses_videomae:
+                result = vm_active                            # your logic has no idle for these operators: the result is what VideoMAE gives
+            elif f == "and":
+                result = logic_active and vm_active          # your table: active only when both say active
+            elif f == "videomae":
+                result = vm_active                            # the output is VideoMAE's answer
+            else:                                             # "or"
+                if vm_active:
+                    result = True
                 elif p["op"] in self.always_active_ops and self.cfg.always_active_uses_videomae:
-                    fused = False                     # the logic cannot see idle here: VideoMAE decides
-                p["working"] = fused
-            key = (self.camera, p["key"])
-            if svc._logged.get(key) != r["ts"]:       # one row per new answer
-                svc._logged[key] = r["ts"]
-                svc.log_row([time.strftime("%Y-%m-%d %H:%M:%S"), f"{ts:.2f}", self.camera, p["key"], p["op"], f"{r['p_active']:.3f}", vote,
-                             svc.class_name(r["top"]), f"{r['top_p']:.3f}", int(logic), int(fused), self.mode])
+                    result = False                            # the logic cannot see idle here: VideoMAE decides
+        r, svc = p["vm_r"], self.svc
+        note = f" (held +{hold_left:.0f}s)" if held else ""                    # VideoMAE says idle, but its hold has not run out yet
+        p["vm_text"] = f"logic {int(logic_active)} | VM {vote} ({svc.class_name(r['top'])} {r['top_p']:.2f}){note} -> {'ACTIVE' if result else 'IDLE'}"
+        key = (self.camera, p["key"])
+        if svc._logged.get(key) != r["ts"]:                   # one row per new answer
+            svc._logged[key] = r["ts"]
+            svc.log_row([time.strftime("%Y-%m-%d %H:%M:%S"), f"{p['vm_ts']:.2f}", self.camera, p["key"], p["op"], f"{r['p_active']:.3f}", vote,
+                         svc.class_name(r["top"]), f"{r['top_p']:.3f}", int(logic_active), int(result), self.mode])
+        return result
 
 
 # ----------------------------------------------------------------------------- start-up (one shared service)
@@ -443,11 +505,17 @@ def attach(camera_id, always_active_ops=(), fps_source=None, config=None, backen
                 log_path = os.path.join(BASE_DIR, cfg.log_dir, time.strftime("videomae_timeline_%Y%m%d_%H%M%S.csv"))
                 _SERVICE = VideoMAEService(cfg, backend, log_path)
                 _SERVICE.start()
+                atexit.register(_stop_at_exit)          # the thread is stopped and joined when the app exits
             except Exception as exc:  # noqa: BLE001
                 print(f"{TAG} NOT started ({type(exc).__name__}: {exc}). The app continues with your logic alone.")
                 return None
         svc = _SERVICE
     return VMHandle(svc, camera_id, always_active_ops, fps_source)
+
+
+def _stop_at_exit():
+    if _SERVICE is not None:
+        _SERVICE.stop()
 
 
 def _reset_for_tests():

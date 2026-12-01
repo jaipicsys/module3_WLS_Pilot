@@ -330,7 +330,7 @@ class FrameLogic:
 
         if self.vm is not None:
             self.vm.observe(frame, persons, now)  # clean crops: before anything is drawn on the frame
-            self.vm.fuse(persons, now)            # ACTIVE if your logic OR VideoMAE says active; AWAY untouched
+            self.vm.fuse(persons, now)            # latest VideoMAE answers; the rule is applied in _update_operators
 
         self._update_operators(persons, now)
         self._count_units(now)
@@ -693,12 +693,15 @@ class FrameLogic:
                     st.last_touch = now
 
                 active = st.last_touch is not None and now - st.last_touch <= o["hold"]
+                if self.vm is not None:
+                    active = self.vm.combine(p, active, now)  # VideoMAE has no hold: its idle is idle at once
                 raw = ACTIVE if active else IDLE
 
                 # Just appeared or just returned: wait the hold time before IDLE
                 if (raw == IDLE
                         and st.status in (None, AWAY)
-                        and now - st.present_since < o["hold"]):
+                        and now - st.present_since < o["hold"]
+                        and not (self.vm is not None and self.vm.decides(p))):
                     continue
 
                 self._update_status(oid, key, st, raw, now)
