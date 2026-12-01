@@ -76,7 +76,7 @@ def get_loss_breakdown(mode="live"):
         else:
             continue
 
-        label = seg["reason"] or "Unspecified"
+        label = seg["reason"] or "Others"
         row = by_reason.setdefault((label, kind), 0.0)
         by_reason[(label, kind)] = row + seg["seconds"]
 
