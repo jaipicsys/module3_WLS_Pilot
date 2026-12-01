@@ -4,6 +4,7 @@ data_*/
 *.json*
 *.log
 *.pt
+*.npz*
 cache/
 output/
 vis*/
@@ -13,3 +14,15 @@ vis*/
 *.avi
 roi_*.png
 __pycache__/
+
+# Model weights
+*.pt
+*.pth
+*.onnx
+
+# Video files
+*.mkv
+*.mp4
+
+# Pose data
+pose/poses/*.npz
