@@ -39,6 +39,10 @@ OBJECT_COLORS = {
     "trolly_box": (255, 120, 0),
     "yellow_person": (0, 255, 255),
 }
+# "two" and "four" (the box-count value classes) get their own bright, easy-to-tell-apart colours, used
+# only when box_debug is on -- so a saved clip or screenshot shows plainly which box is which class, and
+# whether it overlaps the yellow person enough to be counted (a thick box = yes, thin = no).
+BOX_VALUE_COLORS = {"two": (255, 80, 0), "four": (0, 0, 255)}  # BGR: "two" blue-orange, "four" red
 
 COLOR_ACTIVE = (0, 200, 0)
 COLOR_IDLE = (0, 165, 255)
@@ -229,13 +233,20 @@ class FrameLogic:
         bc = self.station.get("box_count") or {}
         self.yellow_name = bc.get("person_class", "Yellow_Person").lower()
         self.yellow_conf = bc.get("person_conf", 0.4)
-        self.box_names = [n.lower() for n in bc.get("box_classes", ["Closed_Box"])]
+        box_classes_cfg = bc.get("box_classes", ["Closed_Box"])
+        if isinstance(box_classes_cfg, dict):                              # {"two": 2, "four": 4}: each class's unit value
+            self.box_values = {str(k).lower(): v for k, v in box_classes_cfg.items()}
+        else:                                                              # a plain list (older configs): each box is worth 1
+            self.box_values = {str(k).lower(): 1 for k in box_classes_cfg}
+        self.box_names = list(self.box_values)
         self.box_conf = bc.get("box_conf", 0.4)
         self.pick_overlap_min = bc.get("overlap_min", 0.1)
+        self.box_debug = bool(bc.get("debug", False))
 
         self.counter = PickCounter(
             overlap_frames=bc.get("overlap_frames", 5),
             release_s=bc.get("release_s", 2),
+            max_value=max(self.box_values.values()) if self.box_values else None,
         )
         self._cin = {"yellow": [], "boxes": []}
         self._pick = None
@@ -529,7 +540,7 @@ class FrameLogic:
                 drawn = False
 
                 if lname in self.box_names and conf >= self.box_conf:
-                    c_boxes.append(box)
+                    c_boxes.append({"box": box, "value": self.box_values.get(lname, 0)})
                     boxes_out.append({"name": name, "conf": float(conf), "box": box})
                     drawn = True
 
@@ -710,14 +721,25 @@ class FrameLogic:
         if ys:
             y = max(ys, key=lambda d: d["conf"])
             box = y["box"]
-            overlap = max((_overlap_ratio(box, b) for b in self._cin["boxes"]),
-                          default=0.0)
-            pick = {"box": box, "overlap": overlap}
+            # the counted box with the most overlap (not just the overlap ratio): its value decides the count
+            best, best_ratio = None, 0.0
+            for b in self._cin["boxes"]:
+                r = _overlap_ratio(box, b["box"])
+                if r > best_ratio:
+                    best, best_ratio = b, r
+            pick = {"box": box, "overlap": best_ratio, "value": best["value"] if best else None}
 
         self._pick = pick
 
         overlapping = bool(pick and pick["overlap"] >= self.pick_overlap_min)
-        n = self.counter.update(now, overlapping)
+        value = pick["value"] if overlapping else None
+        if getattr(self, "box_debug", False) and (ys or self._cin["boxes"]):
+            c = self.counter
+            print(f"[BOXDEBUG] {self.camera_id} yellow={bool(ys)} boxes={[b['value'] for b in self._cin['boxes']]} "
+                  f"best_overlap={(pick['overlap'] if pick else 0.0):.2f} (need >= {self.pick_overlap_min}) "
+                  f"value_read={value} -> locked={c.locked} committed={c._committed} "
+                  f"last_sealed={c._last_sealed} total={c.total}")
+        n = self.counter.update(now, overlapping, value)
 
         if n <= 0:
             return
@@ -862,7 +884,8 @@ class FrameLogic:
             color = COLOR_ACTIVE if overlapping else COLOR_YELLOW
             cv2.rectangle(frame, (x1, y1), (x2, y2), color, 6 if overlapping else 3)
 
-            label = f"YELLOW ov={pick['overlap']:.2f}"
+            label = f"YELLOW ov={pick['overlap']:.2f}" + (f" value={pick['value']}" if pick.get("value") is not None else "")
+            # (counting is instant now: a box commits or corrects the moment it is read, no run-up to show)
             if self.counter.locked:
                 label += " (counted)"
             cv2.putText(frame, label, (x1, max(30, y1 - 12)), FONT, 1.0, color, 3)
@@ -870,8 +893,7 @@ class FrameLogic:
         h = frame.shape[0]
         cv2.putText(
             frame,
-            f"Units counted: {self.counter.total}   "
-            f"overlap {self.counter.run}/{self.counter.overlap_frames}",
+            f"Units counted: {self.counter.total}",
             (30, h - 40), FONT, 1.5, (255, 255, 255), 4,
         )
 
@@ -957,13 +979,34 @@ class FrameLogic:
             color = OBJECT_COLORS.get(ob["name"].lower(), (200, 200, 0))
             cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
 
-        # Closed boxes (the counted class)
+        # Closed boxes (the counted class). With box_debug on, "two" and "four" (the box-count value
+        # classes) are drawn in their own bright colour, with the overlap ratio against the yellow
+        # person's box shown directly on the box: thick + "OK" when it clears pick_overlap_min (so it
+        # could be counted), thin otherwise (so it is invisible to the counter even though it is on screen).
+        y_box = None
+        if getattr(self, "box_debug", False):
+            ys_dbg = self._cin.get("yellow") or []
+            if ys_dbg:
+                y_box = max(ys_dbg, key=lambda d: d["conf"])["box"]
         for b in boxes:
             x1, y1, x2, y2 = map(int, b["box"])
-            color = OBJECT_COLORS.get(b["name"].lower(), (0, 165, 255))
-            cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-            cv2.putText(frame, f"{b['name']} {b['conf']:.2f}",
-                        (x1, max(30, y1 - 10)), FONT, 0.8, color, 2)
+            lname = b["name"].lower()
+            if getattr(self, "box_debug", False) and lname in BOX_VALUE_COLORS:
+                color = BOX_VALUE_COLORS[lname]
+                ov = _overlap_ratio(y_box, b["box"]) if y_box is not None else 0.0
+                ok = ov >= self.pick_overlap_min
+                cv2.rectangle(frame, (x1, y1), (x2, y2), color, 7 if ok else 2)
+                cv2.putText(frame, f"{b['name'].upper()} {b['conf']:.2f}  ov={ov:.2f}" + (" OK" if ok else " (too far from yellow)"),
+                            (x1, max(30, y1 - 10)), FONT, 0.9, color, 3)
+                if y_box is not None:
+                    yc = (int((y_box[0] + y_box[2]) / 2), int((y_box[1] + y_box[3]) / 2))
+                    bc = (int((x1 + x2) / 2), int((y1 + y2) / 2))
+                    cv2.line(frame, yc, bc, color, 2)
+            else:
+                color = OBJECT_COLORS.get(lname, (0, 165, 255))
+                cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+                cv2.putText(frame, f"{b['name']} {b['conf']:.2f}",
+                            (x1, max(30, y1 - 10)), FONT, 0.8, color, 2)
 
         for b in bwts:
             x1, y1, x2, y2 = map(int, b["box"])

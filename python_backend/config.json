@@ -1,6 +1,6 @@
 {
   "host": "0.0.0.0",
-  "flask_port": 5002,
+  "flask_port": 5022,
   "enable_display": false,
   "display_scale": 0.4,
   "device": "auto",
@@ -15,22 +15,22 @@
   "record_retention_days": 7,
   "plant": "Unit 1 Textile",
   "rtsp_urls": {
-    "cam1": "/home/yasmin/EigenState/Activity_Integration/python_backend/packing_13fps.mp4"
+    "cam1": "/home/pranav/pranav_mishra/module3_WLS_Pilot/python_backend/packing_13fps.mp4"
   },
   "file_playback": "every_frame",
   "file_target_fps": 13,
   "file_catch_up": true,
   "models_dir": "models",
-  "pose_model": "/home/yasmin/EigenState/Activity_Integration/python_backend/models/yolov8m-pose.pt",
+  "pose_model": "/home/pranav/pranav_mishra/module3_WLS_Pilot/python_backend/models/yolov8m-pose.pt",
   "operations": {
     "Packing": {
-      "model": "/home/yasmin/EigenState/Activity_Integration/python_backend/models/welspun_imvd_prsn_171126.pt",
+      "model": "/home/pranav/pranav_mishra/module3_WLS_Pilot/python_backend/models/welspun_imvd_prsn_171126.pt",
       "conf_thresh": 0.6
     }
   },
   "tracking": {
-    "person_model": "/home/yasmin/EigenState/Activity_Integration/python_backend/models/welspun_imvd_prsn_171126.pt",
-    "reid_model": "/home/yasmin/EigenState/Activity_Integration/python_backend/models/osnet_x1_0_msmt17.pt",
+    "person_model": "/home/pranav/pranav_mishra/module3_WLS_Pilot/python_backend/models/welspun_imvd_prsn_171126.pt",
+    "reid_model": "/home/pranav/pranav_mishra/module3_WLS_Pilot/python_backend/models/osnet_x1_0_msmt17.pt",
     "max_ids": 12,
     "max_insp_ids": 6,
     "person_classes": ["Person", "Inspection_Person"],
@@ -178,7 +178,7 @@
           "box_count": {
             "person_class": "Yellow_Person",
             "person_conf": 0.4,
-            "box_classes": ["Closed_Box"],
+            "box_classes": { "two": 2, "four": 4 },
             "box_conf": 0.4,
             "overlap_min": 0.1,
             "overlap_frames": 5,
