@@ -19,6 +19,7 @@ from config_utils import (
 )
 from person_tracking import PersonTracker
 from track_people_osnet_frozen import pid_name as tp_name  # P3 for operators, I1 for inspection persons
+from track_people_osnet_frozen import iou_matrix as _iou_matrix
 
 ACTIVE = "active_work"
 IDLE = "idle"
@@ -159,6 +160,10 @@ class FrameLogic:
         self.pose_conf = cfg.get("pose_conf", 0.5)
         self.wrist_conf = cfg.get("wrist_conf", 0.3)
         self.pose_min_kp = cfg.get("pose_min_keypoints", 6)
+        # "crop" (default): pose on a padded crop per operator that needs it.
+        # "full_frame": one pose pass on the whole frame, matched to every operator by IoU.
+        self.pose_mode = str(cfg.get("pose_mode", "crop")).lower()
+        self.pose_match_iou = cfg.get("pose_match_iou", 0.3)
         self.pose_kp_conf = cfg.get("pose_kp_conf", 0.4)
         self.towel_name = cfg.get("towel_class", "Towel").lower()
         self.towel_conf = cfg.get("towel_conf", 0.3)
@@ -242,6 +247,8 @@ class FrameLogic:
         # ---- models ----
         op_cfg = CONFIG["operations"][self.station["operation"]]
         self.det_conf = op_cfg.get("conf_thresh", 0.6)
+        # operations.<op>.imgsz: detector input size (multiple of 32). Not set = model's own (training) size.
+        self.det_imgsz = op_cfg.get("imgsz")
         self.detect_conf = min(
             self.det_conf, self.towel_conf,
             self.bwt_conf, self.near_conf, self.yellow_conf, self.box_conf,
@@ -286,6 +293,18 @@ class FrameLogic:
             roi=self.station.get("roi"),
         )
         self.station_roi = self.tracker.roi
+
+        # ---- single pass (config: tracking.single_pass) ----
+        # The tracker's YOLO run also returns the station objects, so _detect() skips det_model.
+        # Only possible when the tracker and the operation use the SAME weights.
+        self.single_pass = bool(tcfg.get("single_pass", False))
+        self.single_pass_fallbacks = 0
+        if self.single_pass:
+            import os
+            if os.path.realpath(self.tracker.weights) != os.path.realpath(det_weights):
+                raise ValueError("tracking.single_pass needs tracking.person_model and the operation "
+                                 f"model to be the same file ({self.tracker.weights} vs {det_weights})")
+            self.tracker.enable_single_pass(self.detect_classes, self.detect_conf)
         self.tracks = []
         self.bindings = {oid: OperatorBinding() for oid in self.ops}
         self._shift_id = _UNSET
@@ -449,7 +468,18 @@ class FrameLogic:
 
     # ---------------- detection ----------------
 
-    def _detect(self, frame):
+    def _object_detections(self, frame):
+        """(xyxy, classes, confs) of the station objects for THIS frame: from the tracker's single
+        pass when available, otherwise from the separate detector (two-pass mode)."""
+        objs = getattr(self.tracks, "objects", None) if self.single_pass else None
+        if objs is not None:
+            xyxy, classes, confs = objs
+            return xyxy, [int(c) for c in classes], confs
+        if self.single_pass:
+            self.single_pass_fallbacks += 1
+            if self.single_pass_fallbacks in (1, 100, 1000):
+                print(f"[WARNING] {self.camera_id}: single-pass objects missing, used the detector "
+                      f"({self.single_pass_fallbacks}x)")
         result = self.det_model.predict(
             frame,
             conf=self.detect_conf,
@@ -457,19 +487,23 @@ class FrameLogic:
             device=self.device,
             half=self.half,
             verbose=False,
+            **({"imgsz": self.det_imgsz} if self.det_imgsz else {}),
         )[0]
+        boxes = result.boxes
+        if boxes is None or len(boxes) == 0:
+            return np.zeros((0, 4), np.float32), [], np.zeros(0, np.float32)
+        return (boxes.xyxy.cpu().numpy(), boxes.cls.int().cpu().tolist(),
+                boxes.conf.cpu().numpy())
+
+    def _detect(self, frame):
+        xyxy, classes, confs = self._object_detections(frame)
 
         towels, bwts, near, wobjs = [], [], [], []
         objects, boxes_out = [], []
         yellow, c_boxes = [], []
         self.raw = []
 
-        boxes = result.boxes
-        if boxes is not None and len(boxes) > 0:
-            xyxy = boxes.xyxy.cpu().numpy()
-            classes = boxes.cls.int().cpu().tolist()
-            confs = boxes.conf.cpu().numpy()
-
+        if len(classes) > 0:
             for box, cls, conf in zip(xyxy, classes, confs):
                 name = self.names[cls]
                 lname = name.lower()
@@ -513,11 +547,43 @@ class FrameLogic:
 
         persons = self._assign_operators()
 
-        for p in persons:
-            if self.ops[p["op"]]["needs_pose"]:
-                p["kxy"], p["kconf"] = self._pose_on_crop(frame, p["box"])
+        if self.pose_mode == "full_frame":
+            # ONE pose pass on the whole frame, keypoints given to EVERY operator.
+            self._pose_full_frame(frame, persons)
+        else:
+            for p in persons:
+                if self.ops[p["op"]]["needs_pose"]:
+                    p["kxy"], p["kconf"] = self._pose_on_crop(frame, p["box"])
 
         return persons, towels, bwts, near, wobjs, objects, boxes_out
+
+    def _pose_full_frame(self, frame, persons):
+        """operator_status.pose_mode = "full_frame": run the pose model once on the full frame and
+        give each operator the pose whose box overlaps its tracked box best (IoU >= pose_match_iou)."""
+        if not persons:
+            return
+        res = self.pose_model.predict(
+            frame, conf=self.pose_conf, device=self.device,
+            half=self.half, verbose=False,
+        )[0]
+        if res.keypoints is None or res.boxes is None or len(res.boxes) == 0:
+            return
+        pb = res.boxes.xyxy.cpu().numpy().astype(np.float32)
+        kxy = res.keypoints.xy.cpu().numpy()
+        kconf = (res.keypoints.conf.cpu().numpy() if res.keypoints.conf is not None
+                 else np.ones(kxy.shape[:2], np.float32))
+        tb = np.array([p["box"] for p in persons], np.float32)
+        ious = _iou_matrix(tb, pb)                      # persons x poses
+        # greedy one-to-one: best overlaps first
+        used_p, used_k = set(), set()
+        for flat in np.argsort(-ious, axis=None):
+            i, j = np.unravel_index(flat, ious.shape)
+            if ious[i, j] < self.pose_match_iou:
+                break
+            if i in used_p or j in used_k:
+                continue
+            used_p.add(i); used_k.add(j)
+            persons[i]["kxy"], persons[i]["kconf"] = kxy[j], kconf[j]
 
     def _assign_operators(self):
         """Every bound P-ID that is visible, with the operator whose logic it uses."""

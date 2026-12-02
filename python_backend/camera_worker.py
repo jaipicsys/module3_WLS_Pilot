@@ -41,6 +41,11 @@ if FILE_PLAYBACK not in ("realtime", "every_frame"):
     FILE_PLAYBACK = "realtime"
 FILE_LOOP = bool(CONFIG.get("file_loop", False))
 FILE_EXIT_WHEN_DONE = bool(CONFIG.get("file_exit_when_done", True))
+# "every_frame" file tests only (RTSP and "realtime" playback are unaffected):
+# "file_target_fps": 13    process ~13 frames per second of video (others skipped without decoding)
+# "file_catch_up": true    after a slow frame, catch up instead of drifting further behind real time
+FILE_TARGET_FPS = float(CONFIG.get("file_target_fps") or 0)
+FILE_CATCH_UP = bool(CONFIG.get("file_catch_up", False))
 _FILE_WORKERS = set()          # camera ids that are currently playing a file
 _FILE_LOCK = threading.Lock()
 
@@ -71,7 +76,15 @@ class FileReader:
         if not self.cap.isOpened():
             raise RuntimeError(f"Cannot open {path}")
         fps = self.cap.get(cv2.CAP_PROP_FPS)
-        self._dt = 1.0 / (fps if 1 <= fps <= 120 else 25.0)
+        src_fps = fps if 1 <= fps <= 120 else 25.0
+        # "file_target_fps": 13  -> process ~13 frames per second of video (the others are skipped with
+        #                           grab(), no decoding). Not set / >= source fps = every frame (as before).
+        target = FILE_TARGET_FPS if FILE_TARGET_FPS and 0 < FILE_TARGET_FPS < src_fps else src_fps
+        self._step = src_fps / target           # source frames per processed frame (e.g. 25/13 = 1.92)
+        self._pos = 0.0                         # next source frame (fractional) to process
+        self._src_idx = 0                       # source frames consumed so far
+        self.fps = target
+        self._dt = 1.0 / target
         self._next = None
         self.ended = False
         self.stopped = False
@@ -83,14 +96,29 @@ class FileReader:
         if self._next is not None and now < self._next:   # normal speed: wait for this frame's time
             time.sleep(self._next - now)
             now = self._next
-        self._next = now + self._dt                        # if the machine is slower: no catch-up burst
+        if FILE_CATCH_UP and self._next is not None:
+            # "file_catch_up": keep the video's clock - after a slow frame the next ones are not
+            # delayed, so the run catches up (whole file ~ real time if the AVERAGE frame is fast enough)
+            self._next += self._dt
+        else:
+            self._next = now + self._dt                    # if the machine is slower: no catch-up burst
+        target = int(round(self._pos))
+        while self._src_idx < target:                      # skip frames without decoding them
+            if not self.cap.grab():
+                self.ended = True
+                return False, None
+            self._src_idx += 1
         ok, frame = self.cap.read()
         if not ok:
             self.ended = True
             return False, None
+        self._src_idx += 1
+        self._pos += self._step
         return True, frame
 
     def get(self, prop):
+        if prop == cv2.CAP_PROP_FPS:
+            return self.fps                                # the rate frames are delivered at
         return self.cap.get(prop)
 
 

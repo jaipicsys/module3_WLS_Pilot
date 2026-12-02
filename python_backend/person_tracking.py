@@ -81,6 +81,13 @@ def _resolve_classes(spec, default, names):
     return list(dict.fromkeys(out))  # no duplicates, order kept
 
 
+class TrackList(list):
+    """The tracks of ONE frame (a normal list). In single-pass mode (tracking.single_pass) .objects holds the
+    non-person detections of the SAME frame as (xyxy, cls, conf) numpy arrays, so the station logic does not
+    run the detector a second time. None = not available (two-pass mode): the logic runs its own detector."""
+    objects = None
+
+
 class PersonTracker:
     def __init__(self, camera_id, device, half, fallback_weights=None, fallback_class=0,
                  roi=None):
@@ -115,6 +122,10 @@ class PersonTracker:
         else:
             raise ValueError("tracking.person_model is not set in config.json")
         self.model = YOLO(weights)
+        self.weights = weights
+        self.single_pass = False   # see enable_single_pass()
+        self._split_out = None
+        self.split_calls = 0
 
         # ---- which classes are tracked as people (default: only person_class, as before) ----
         # tracking.person_classes      e.g. ["Person", "Inspection_Person"] (names or ids)
@@ -417,13 +428,27 @@ class PersonTracker:
             # Time-based settings (learn_s, verify_after_s, ...) follow the real rate.
             self.mgr.fps = float(np.clip(1.0 / self._dt, 1, 60))
 
-        res = self.model.track(
-            frame, persist=True, tracker=str(self.yaml_path),
-            classes=self.person_classes, conf=self.args.conf, imgsz=self.args.imgsz,
-            device=self.device, half=self.half, verbose=False,
-            # one human can be detected as two classes: keep only the stronger box
-            agnostic_nms=len(self.person_classes) > 1,
-        )[0]
+        if self.single_pass:
+            # ONE pass for people AND station objects. Class-aware NMS here (a towel on a person must
+            # survive); _split_for_tracker() keeps the full list for the logic and hands BoT-SORT only
+            # the people (with the person-vs-person agnostic NMS the two-pass mode did).
+            self._split_out = None
+            res = self.model.track(
+                frame, persist=True, tracker=str(self.yaml_path),
+                classes=self._pass_classes, conf=min(self.args.conf, self._obj_conf),
+                imgsz=self.args.imgsz, device=self.device, half=self.half, verbose=False,
+                agnostic_nms=False,
+            )[0]
+            objects = self._split_out
+        else:
+            objects = None
+            res = self.model.track(
+                frame, persist=True, tracker=str(self.yaml_path),
+                classes=self.person_classes, conf=self.args.conf, imgsz=self.args.imgsz,
+                device=self.device, half=self.half, verbose=False,
+                # one human can be detected as two classes: keep only the stronger box
+                agnostic_nms=len(self.person_classes) > 1,
+            )[0]
 
         b = res.boxes
         if b is not None and b.id is not None and len(b):
@@ -465,7 +490,51 @@ class PersonTracker:
                  "cls": cl, "inspection": insp, "outside": not inside}
             )
         self._debug_tracks = visible
-        return visible
+        out = TrackList(visible)
+        out.objects = objects
+        return out
+
+    # ------------------------------------------------------------------ #
+    # single pass: one YOLO run for people (tracker) + station objects (logic)
+    # ------------------------------------------------------------------ #
+    def enable_single_pass(self, object_classes, object_conf):
+        """Called by FrameLogic when tracking.single_pass is true and both use the SAME weights."""
+        self._obj_classes = sorted({int(c) for c in object_classes} - set(self.person_classes))
+        self._obj_conf = float(object_conf)
+        self._pass_classes = sorted(set(self.person_classes) | set(self._obj_classes))
+        # Must run BEFORE Ultralytics' tracker callback (registered by the warm-up track() call).
+        cbs = self.model.callbacks["on_predict_postprocess_end"]
+        if self._split_for_tracker not in cbs:
+            cbs.insert(0, self._split_for_tracker)
+        self.single_pass = True
+        names = self.model.names
+        print(f"[INFO] {self.camera_id}: SINGLE PASS on - one YOLO run (imgsz {self.args.imgsz}) for people "
+              f"{[names[c] for c in self.person_classes]} + objects {[names[c] for c in self._obj_classes]}")
+
+    def _split_for_tracker(self, predictor):
+        if not self.single_pass:
+            return
+        import torch
+        import torchvision
+        for i, r in enumerate(predictor.results):
+            b = r.boxes
+            if b is None or len(b) == 0:
+                self._split_out = (np.zeros((0, 4), np.float32), np.zeros(0, int), np.zeros(0, np.float32))
+                continue
+            cls, conf = b.cls.int(), b.conf
+            is_p = torch.isin(cls, torch.as_tensor(self.person_classes, device=cls.device))
+            o = ~is_p & (conf >= self._obj_conf)
+            self._split_out = (b.xyxy[o].cpu().numpy(), cls[o].cpu().numpy(), conf[o].cpu().numpy())
+            idx = (is_p & (conf >= self.args.conf)).nonzero().flatten()
+            if len(self.person_classes) > 1 and len(idx) > 1:
+                keep = torchvision.ops.nms(b.xyxy[idx].float(), conf[idx].float(), float(predictor.args.iou))
+                idx = idx[keep]
+            feats = getattr(r, "feats", None)
+            sub = r[idx]
+            if feats is not None and len(feats):
+                sub.feats = feats[idx.to(feats.device)] if torch.is_tensor(feats) else [feats[j] for j in idx.tolist()]
+            predictor.results[i] = sub
+        self.split_calls += 1
 
     def _track_class(self, lid, cls, fi):
         """Class of a tracker id = majority of its last 15 detections, so a person who flickers
