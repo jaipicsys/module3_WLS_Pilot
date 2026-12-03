@@ -7,9 +7,10 @@ import numpy as np
 import torch
 from ultralytics import YOLO
 
+import action_model
+import gpu_stats
 import operator_db
 import unit_count_db
-import videomae_service
 from box_counter import PickCounter
 from config_utils import (
     CONFIG,
@@ -320,9 +321,11 @@ class FrameLogic:
         self.state = {}
         self.raw = []
 
-        # ---- VideoMAE action model: a second opinion for ACTIVE / IDLE (optional: config.json -> "videomae") ----
+        gpu_stats.start()  # idempotent: only the first camera actually starts the sampler
+
+        # ---- action model: a second opinion for ACTIVE / IDLE (config.json -> "action_model" picks videomae/x3ds/none) ----
         # None when it is switched off or could not start: then nothing below changes.
-        self.vm = videomae_service.attach(
+        self.vm = action_model.attach(
             camera_id,
             always_active_ops=[oid for oid, o in self.ops.items() if o["logic_name"] == "always_active"],
             fps_source=lambda: (self.tracker.frame_idx, self.tracker.fps),
@@ -982,3 +985,12 @@ class FrameLogic:
         # ReID diagnostics from track_people_osnet_frozen.py: appearance distances,
         # confidence, pending threshold, recent switch reason and event history.
         self.tracker.draw_debug(frame, self.tracks)
+
+        # Live GPU: this process first (green), whole card (grey), other-job warning (red).
+        colours = [(0, 255, 0), (200, 200, 200), (0, 0, 255)]
+        y = 10
+        for i, label in enumerate(gpu_stats.lines()):
+            (tw, th), _ = cv2.getTextSize(label, FONT, 0.8, 2)
+            cv2.rectangle(frame, (10, y), (10 + tw + 20, y + th + 16), (0, 0, 0), -1)
+            cv2.putText(frame, label, (20, y + th + 6), FONT, 0.8, colours[min(i, 2)], 2)
+            y += th + 18

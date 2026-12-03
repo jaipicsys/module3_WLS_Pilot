@@ -57,13 +57,13 @@ RTSP_SOURCE = "rtsp://192.168.2.10:8554/cam1"
 VIDEO_SOURCE = "/home/yasmin/EigenState/Excavator/tracking/input/packing.mp4"
 USE_RTSP = True  # True -> RTSP_SOURCE, False -> VIDEO_SOURCE
 SOURCE = RTSP_SOURCE if USE_RTSP else VIDEO_SOURCE
-WEIGHTS = "/home/pranav/pranav_mishra/module3_WLS_Pilot/python_backend/models/welspun_imvd_prsn_171126.pt"
+WEIGHTS = "/home/sarath/x3d_s/new_nov30/integeration/module3_WLS_Pilot/python_backend/models/welspun_imvd_prsn_171126.pt"
 MAX_IDS = 7  # total people that can ever appear (closed set)
 # Step 4 appearance model. First file that exists is used: the OSNet .pt weights run in PyTorch
 # (no extra installs), or the .onnx made by export_osnet.py (needs onnxruntime). If neither exists
 # -> torchvision ResNet50. Set REID_MODEL = None to force ResNet50.
-REID_CANDIDATES = ["/home/pranav/pranav_mishra/module3_WLS_Pilot/python_backend/models/osnet_x1_0_msmt17.pt",
-                   "/home/pranav/pranav_mishra/module3_WLS_Pilot/python_backend/models/osnet_x1_0_msmt17.onnx"]
+REID_CANDIDATES = ["/home/sarath/x3d_s/new_nov30/integeration/module3_WLS_Pilot/python_backend/models/osnet_x1_0_msmt17.pt",
+                   "/home/sarath/x3d_s/new_nov30/integeration/module3_WLS_Pilot/python_backend/models/osnet_x1_0_msmt17.onnx"]
 REID_MODEL = next((p for p in REID_CANDIDATES if os.path.exists(p)), None)
 GALLERY_MODE = "frozen"  # "rolling" = keep learning (verified samples only), "frozen" = learn first 60 s then lock
 GALLERY_SIZE = 40

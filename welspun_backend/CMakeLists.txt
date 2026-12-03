@@ -14,7 +14,7 @@ endif()
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 
 # ONNX Runtime
-set(ONNXRUNTIME_ROOT "/home/srivatsa/onnxruntime-linux-x64-gpu-1.19.2")
+set(ONNXRUNTIME_ROOT "/home/sarath/onnxruntime-linux-x64-gpu-1.20.1")
 
 # OpenCV
 find_package(OpenCV REQUIRED)
