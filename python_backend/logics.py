@@ -21,6 +21,7 @@ from config_utils import (
 from person_tracking import PersonTracker
 from track_people_osnet_frozen import pid_name as tp_name  # P3 for operators, I1 for inspection persons
 from track_people_osnet_frozen import iou_matrix as _iou_matrix
+from face_blur import FaceBlurrer
 
 ACTIVE = "active_work"
 IDLE = "idle"
@@ -181,8 +182,15 @@ class FrameLogic:
         self.wobj_conf = cfg.get("wrist_box_conf", 0.3)
         self.hold = cfg.get("active_hold_seconds", 3)
         self.debounce = cfg.get("debounce_seconds", 0)
+        # ACTIVE -> IDLE only after the idle condition has lasted this long; IDLE -> ACTIVE is immediate.
+        self.idle_confirm = cfg.get("idle_confirm_seconds", 5)
         self.away_seconds = cfg.get("away_seconds", 5)
         self.debug_draw = cfg.get("debug_draw", False)
+        # "minimal" (default): operator status boxes + units counter only. "full": every debug annotation.
+        self.overlay = str(cfg.get("overlay", "minimal")).lower()
+        # Head blur on the output video (config.json -> "face_blur"); reuses the full-frame pose pass
+        self.face_blur = FaceBlurrer(CONFIG.get("face_blur", {}))
+        self._pose_all = None
         self.ignore_names = [n.lower() for n in cfg.get("ignore_classes", [])]
         self.draw = CONFIG.get("enable_display", False)
 
@@ -342,6 +350,7 @@ class FrameLogic:
         t1 = time.time()
         self._update_bindings(now)
 
+        self._pose_all = None
         persons, towels, bwts, near, wobjs, objects, boxes = self._detect(frame)
         t2 = time.time()
 
@@ -356,6 +365,10 @@ class FrameLogic:
 
         self._update_operators(persons, now)
         self._count_units(now)
+
+        if self.face_blur.enabled:
+            # after VideoMAE has taken its clean crops, before any annotation is drawn
+            frame = self.face_blur.apply(frame, self._pose_all, [t["box"] for t in self.tracks])
 
         if self.draw:
             self._draw(frame, persons, towels, bwts, near, wobjs, objects, boxes, now)
@@ -563,18 +576,29 @@ class FrameLogic:
     def _pose_full_frame(self, frame, persons):
         """operator_status.pose_mode = "full_frame": run the pose model once on the full frame and
         give each operator the pose whose box overlaps its tracked box best (IoU >= pose_match_iou)."""
-        if not persons:
+        blur = self.face_blur.enabled
+        if not persons and not blur:
             return
+        # With face blur on, the same pass also keeps low-confidence people (det_conf) for blurring;
+        # only detections >= pose_conf are matched to operators, exactly as before.
+        conf = min(self.pose_conf, self.face_blur.det_conf) if blur else self.pose_conf
         res = self.pose_model.predict(
-            frame, conf=self.pose_conf, device=self.device,
+            frame, conf=conf, device=self.device,
             half=self.half, verbose=False,
         )[0]
         if res.keypoints is None or res.boxes is None or len(res.boxes) == 0:
             return
         pb = res.boxes.xyxy.cpu().numpy().astype(np.float32)
+        pc = res.boxes.conf.cpu().numpy()
         kxy = res.keypoints.xy.cpu().numpy()
         kconf = (res.keypoints.conf.cpu().numpy() if res.keypoints.conf is not None
                  else np.ones(kxy.shape[:2], np.float32))
+        if blur:
+            self._pose_all = (pb, kxy, kconf)
+        keep = pc >= self.pose_conf
+        pb, kxy, kconf = pb[keep], kxy[keep], kconf[keep]
+        if not persons or len(pb) == 0:
+            return
         tb = np.array([p["box"] for p in persons], np.float32)
         ious = _iou_matrix(tb, pb)                      # persons x poses
         # greedy one-to-one: best overlaps first
@@ -765,18 +789,12 @@ class FrameLogic:
                 if self.vm is not None:
                     active = self.vm.combine(p, active, now)  # VideoMAE has no hold: its idle is idle at once
                 raw = ACTIVE if active else IDLE
-
-                # Just appeared or just returned: wait the hold time before IDLE
-                if (raw == IDLE
-                        and st.status in (None, AWAY)
-                        and now - st.present_since < o["hold"]
-                        and not (self.vm is not None and self.vm.decides(p))):
-                    continue
-
                 self._update_status(oid, key, st, raw, now)
                 continue
 
             st.present_since = None
+            # A frame or two without this P-ID (ID flicker) neither confirms nor cancels a pending idle;
+            # a real absence ends in AWAY, which clears it (_commit).
 
             # Not seen: hold the status for id_grace seconds (ID may come back).
             # AWAY then starts at the last time the P-ID was seen.
@@ -787,21 +805,30 @@ class FrameLogic:
                 self._commit(oid, key, st, AWAY, st.last_seen)
 
     def _update_status(self, oid, key, st, raw, now):
-        if st.status is None:
-            self._commit(oid, key, st, raw, now)
+        """Asymmetric switching:
+        - ACTIVE is committed at once (from IDLE, AWAY or a new operator).
+        - IDLE is committed only after the idle condition has held continuously for
+          idle_confirm_seconds; any active frame in between cancels it.
+        The DB and the video get exactly this switched state at the moment it switches:
+        an idle segment starts when it is confirmed (idle onset + idle_confirm_seconds),
+        and the active segment before it runs until then. Nothing is back-dated."""
+        if raw == ACTIVE:
+            st.candidate = None
+            if st.status != ACTIVE:
+                self._commit(oid, key, st, ACTIVE, now)
             return
 
-        if raw == st.status:
+        if st.status == IDLE:
             st.candidate = None
             return
 
-        if raw != st.candidate:
-            st.candidate = raw
+        if st.candidate != IDLE:
+            st.candidate = IDLE
             st.candidate_since = now
             return
 
-        if now - st.candidate_since >= self.debounce:
-            self._commit(oid, key, st, raw, st.candidate_since)
+        if now - st.candidate_since >= self.idle_confirm:
+            self._commit(oid, key, st, IDLE, now)
 
     def _commit(self, oid, key, st, state, start_ts):
         """oid = operator whose logic is used (idle reason), key = P-ID stored in the DB."""
@@ -872,7 +899,52 @@ class FrameLogic:
             (30, h - 40), FONT, 1.5, (255, 255, 255), 4,
         )
 
+    def _status_style(self, key):
+        st = self.state.get(key) or OperatorState()
+        if st.status == ACTIVE:
+            return COLOR_ACTIVE, "ACTIVE"
+        if st.status == IDLE:
+            return COLOR_IDLE, "IDLE"
+        return COLOR_PENDING, "..."
+
+    def _draw_minimal(self, frame, persons):
+        """Clean output: one box + status tag per operator and the unit count at the top centre.
+        Sizes scale with the frame height (tuned at 1080p) so they stay readable after record_scale."""
+        h, w = frame.shape[:2]
+        s = h / 1080.0
+        box_t = max(2, round(3 * s))
+        fs, ft = 0.9 * s, max(1, round(2 * s))
+        pad = max(4, round(8 * s))
+
+        for p in persons:
+            x1, y1, x2, y2 = map(int, p["box"])
+            color, status = self._status_style(p["key"])
+            label = f"{p['op']}  {status}"
+            cv2.rectangle(frame, (x1, y1), (x2, y2), color, box_t, cv2.LINE_AA)
+
+            (tw, th), base = cv2.getTextSize(label, FONT, fs, ft)
+            bh = th + base + 2 * pad
+            top = y1 - bh if y1 - bh >= 0 else y1          # no room above: put the tag inside the box
+            cv2.rectangle(frame, (x1, top), (x1 + tw + 2 * pad, top + bh), color, -1)
+            cv2.putText(frame, label, (x1 + pad, top + pad + th), FONT, fs, (0, 0, 0), ft, cv2.LINE_AA)
+
+        # Units produced: top centre on a dark translucent panel
+        text = f"Units produced: {self.counter.total}"
+        ufs, uft = 1.2 * s, max(2, round(3 * s))
+        upad = max(6, round(14 * s))
+        (tw, th), base = cv2.getTextSize(text, FONT, ufs, uft)
+        x0 = (w - tw) // 2 - upad
+        y0 = max(4, round(12 * s))
+        x1, y1 = x0 + tw + 2 * upad, y0 + th + base + 2 * upad
+        roi = frame[y0:y1, x0:x1]
+        frame[y0:y1, x0:x1] = cv2.addWeighted(roi, 0.35, np.zeros_like(roi), 0.65, 0)
+        cv2.putText(frame, text, (x0 + upad, y0 + upad + th), FONT, ufs, (255, 255, 255), uft, cv2.LINE_AA)
+
     def _draw(self, frame, persons, towels, bwts, near, wobjs, objects, boxes, now):
+        if self.overlay != "full":
+            self._draw_minimal(frame, persons)
+            return
+
         self._draw_pick(frame)
 
         if self.debug_draw:
