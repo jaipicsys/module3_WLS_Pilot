@@ -28,6 +28,7 @@ class X3DSConfig:
     idle_classes: list = field(default_factory=lambda: ["background"])
     idle_indices: list = None
     active_threshold: float = 0.5           # P(active) = 1 - P(idle); active when at least this
+    vote: str = "threshold"                 # "threshold": active when P(active) >= active_threshold | "argmax": top class decides (as videomae_service)
     # ---- what the model is fed (fixed by training - see crop.py / encoder.py) ----
     expand: float = 1.5                     # person box enlarged 1.5x, as in person_lib.EXPAND
     smooth: float = 0.6                     # box smoothing between frames, as in person_lib.SMOOTH
@@ -40,6 +41,7 @@ class X3DSConfig:
     min_cover: float = 0.6                  # a clip needs to span at least this much of window_seconds
     min_frames: int = 4
     # ---- fusion ----
+    fusion: str = "or"                      # "or": logic OR model (default, unchanged) | "and": logic AND model (as videomae_service default)
     always_active_uses_x3ds: bool = True
     log_timeline: bool = True
     log_dir: str = "logs"
@@ -57,6 +59,10 @@ class X3DSConfig:
         c = cls(**d)
         if c.mode not in ("shadow", "fuse"):
             raise ValueError(f"x3ds.mode must be 'shadow' or 'fuse', not '{c.mode}'")
+        if c.fusion not in ("or", "and"):
+            raise ValueError(f"x3ds.fusion must be 'or' or 'and', not '{c.fusion}'")
+        if c.vote not in ("threshold", "argmax"):
+            raise ValueError(f"x3ds.vote must be 'threshold' or 'argmax', not '{c.vote}'")
         if c.time_source not in ("wall", "frames"):
             raise ValueError("x3ds.time_source must be 'wall' or 'frames'")
         if not 0.0 <= c.smooth < 1.0:

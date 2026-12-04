@@ -237,7 +237,10 @@ class X3DSHandle:
                 p["vm"] = None
                 continue
             p["vm_r"] = r
-            p["vm"] = "active" if r["p_active"] >= thr else "idle"
+            if self.cfg.vote == "argmax":
+                p["vm"] = "idle" if r["top"] in self.svc.idle_idx else "active"   # top class decides (as videomae_service)
+            else:
+                p["vm"] = "active" if r["p_active"] >= thr else "idle"
 
     def decides(self, p):
         """True when X3D-S has a fresh answer and the mode is 'fuse': X3D-S has no hold of its
@@ -255,10 +258,12 @@ class X3DSHandle:
         vm_active = vote == "active"
         result = logic_active
         if self.mode == "fuse":
-            if vm_active:
+            if p["op"] in self.always_active_ops and self.cfg.always_active_uses_x3ds:
+                result = vm_active                    # the logic cannot see idle here: the model decides
+            elif self.cfg.fusion == "and":
+                result = logic_active and vm_active   # active only when both say active (as videomae_service default)
+            elif vm_active:                           # "or" (default): unchanged
                 result = True
-            elif p["op"] in self.always_active_ops and self.cfg.always_active_uses_x3ds:
-                result = False                        # the logic cannot see idle here: the model decides
         r, svc = p["vm_r"], self.svc
         p["vm_text"] = f"logic {int(logic_active)} | X3D {vote} ({svc.class_name(r['top'])} {r['top_p']:.2f}) -> " \
                        f"{'ACTIVE' if result else 'IDLE'}"
