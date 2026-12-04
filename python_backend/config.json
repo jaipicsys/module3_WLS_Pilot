@@ -179,10 +179,11 @@
             "person_class": "Yellow_Person",
             "person_conf": 0.4,
             "box_classes": { "two": 2, "four": 4 },
-            "box_conf": 0.4,
+            "box_conf": 0.6,
             "overlap_min": 0.1,
             "overlap_frames": 5,
-            "release_s": 2
+            "release_s": 2,
+            "debug": true
           },
           "operators": {
             "OP1": {

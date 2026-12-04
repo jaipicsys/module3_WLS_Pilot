@@ -229,7 +229,10 @@ class FrameLogic:
         if not self.ops:
             raise ValueError(f"Station {self.station_id}: no enabled operators")
 
-        # ---- unit counting (yellow person, no pose) ----
+        # ---- unit counting (no person/pose check any more: see _count_units) ----
+        # person_class / person_conf / overlap_min no longer gate a count -- ANY detected "two"/"four"
+        # box counts on its own, whoever (if anyone) is holding it. They are still read here only so an
+        # existing config does not error; yellow_name/yellow_conf are otherwise unused now.
         bc = self.station.get("box_count") or {}
         self.yellow_name = bc.get("person_class", "Yellow_Person").lower()
         self.yellow_conf = bc.get("person_conf", 0.4)
@@ -250,6 +253,10 @@ class FrameLogic:
         )
         self._cin = {"yellow": [], "boxes": []}
         self._pick = None
+        # ---- box-count debugging (box_count.debug = true): frame-numbered log + video annotation ----
+        self.frame_no = -1            # 0-based index of the frame being processed (= source frame in every_frame mode)
+        self._last_read_sig = None    # what was read last frame: a log line is printed only when it changes
+        self._count_flash = None      # (frame_no, units, reason) of the last count, shown on the video for ~2 s
 
         # ---- device ----
         device = CONFIG.get("device", "auto")
@@ -328,7 +335,7 @@ class FrameLogic:
         print(f"[INFO] {camera_id}: operators "
               f"{ {k: v['logic_name'] for k, v in self.ops.items()} }, "
               f"bind after {self.bind_seconds}s in ROI, "
-              f"counting {self.box_names} touched by {self.yellow_name}")
+              f"counting {self.box_names} on sight (no person/overlap check)")
 
         # Keyed by P-ID label ("P2"). camera_worker may replace this dict on a
         # stream gap; entries are created on demand, so that is fine.
@@ -348,6 +355,7 @@ class FrameLogic:
     def process(self, frame, tracks=None):
         t0 = time.time()
         now = t0
+        self.frame_no += 1
         self._check_shift(now)
 
         self.tracks = tracks if tracks is not None else self.tracker.update(frame)
@@ -540,7 +548,7 @@ class FrameLogic:
                 drawn = False
 
                 if lname in self.box_names and conf >= self.box_conf:
-                    c_boxes.append({"box": box, "value": self.box_values.get(lname, 0)})
+                    c_boxes.append({"box": box, "value": self.box_values.get(lname, 0), "conf": float(conf), "name": lname})
                     boxes_out.append({"name": name, "conf": float(conf), "box": box})
                     drawn = True
 
@@ -715,31 +723,37 @@ class FrameLogic:
     # ---------------- unit counting ----------------
 
     def _count_units(self, now):
+        # No person check any more: ANY detected "two"/"four" box counts on its own, whoever (if anyone)
+        # is holding it. If more than one countable box is visible in the same frame at once, the
+        # highest-confidence detection is the one read (in practice only one is ever visible here).
+        boxes = self._cin["boxes"]
         pick = None
-        ys = self._cin["yellow"]
-
-        if ys:
-            y = max(ys, key=lambda d: d["conf"])
-            box = y["box"]
-            # the counted box with the most overlap (not just the overlap ratio): its value decides the count
-            best, best_ratio = None, 0.0
-            for b in self._cin["boxes"]:
-                r = _overlap_ratio(box, b["box"])
-                if r > best_ratio:
-                    best, best_ratio = b, r
-            pick = {"box": box, "overlap": best_ratio, "value": best["value"] if best else None}
+        if boxes:
+            best = max(boxes, key=lambda b: b["conf"])
+            pick = {"box": best["box"], "value": best["value"]}
 
         self._pick = pick
 
-        overlapping = bool(pick and pick["overlap"] >= self.pick_overlap_min)
-        value = pick["value"] if overlapping else None
-        if getattr(self, "box_debug", False) and (ys or self._cin["boxes"]):
-            c = self.counter
-            print(f"[BOXDEBUG] {self.camera_id} yellow={bool(ys)} boxes={[b['value'] for b in self._cin['boxes']]} "
-                  f"best_overlap={(pick['overlap'] if pick else 0.0):.2f} (need >= {self.pick_overlap_min}) "
-                  f"value_read={value} -> locked={c.locked} committed={c._committed} "
-                  f"last_sealed={c._last_sealed} total={c.total}")
+        overlapping = pick is not None     # kept as the name PickCounter.update() expects
+        value = pick["value"] if pick else None
+        c = self.counter
+        before = (c.locked, c._committed, c._last_sealed, c.total)
         n = self.counter.update(now, overlapping, value)
+
+        if n > 0:
+            reason = "UPGRADE open box" if before[0] else "NEW box"
+            self._count_flash = (self.frame_no, n, reason)
+        if self.box_debug:
+            sig = (value, tuple(sorted(b["name"] for b in boxes)))
+            if n > 0 or sig != self._last_read_sig:
+                seen = ", ".join(f"{b['name']} {b['conf']:.2f}" for b in sorted(boxes, key=lambda b: -b["conf"]))
+                tag = f"COUNT +{n} ({self._count_flash[2]})" if n > 0 else "no count"
+                print(f"[BOXLOG] {self.camera_id} frame={self.frame_no:06d} t={self._vtime()} "
+                      f"seen=[{seen}] read={value} | {tag} | "
+                      f"before: locked={before[0]} committed={before[1]} sealed={before[2]} total={before[3]} "
+                      f"-> after: locked={c.locked} committed={c._committed} sealed={c._last_sealed} total={c.total}",
+                      flush=True)
+            self._last_read_sig = sig
 
         if n <= 0:
             return
@@ -758,8 +772,8 @@ class FrameLogic:
         }
         try:
             unit_count_db.add_count(info, n, now_dt)
-            print(f"[COUNT] {self.camera_id}: +{n} unit, "
-                  f"session total {self.counter.total}")
+            print(f"[COUNT] {self.camera_id}: frame={self.frame_no:06d} t={self._vtime()} +{n} unit, "
+                  f"session total {self.counter.total}", flush=True)
         except Exception as e:
             print(f"[ERROR] unit_count write failed: {e}")
 
@@ -876,15 +890,64 @@ class FrameLogic:
 
     # ---------------- drawing ----------------
 
+    def _vtime(self):
+        """Video time of the current frame (mm:ss.s), from the frame number and the tracker fps."""
+        fps = getattr(self.tracker, "fps", None) or 13.0
+        t = max(0, self.frame_no) / float(fps)
+        return f"{int(t // 60):02d}:{t % 60:04.1f}"
+
+    def _draw_box_debug(self, frame, draw_boxes=True):
+        """box_count.debug: every "two"/"four" detection (class + conf; the one READ this frame is thick
+        and marked READ), plus a panel with frame number, video time, counter state and the last count."""
+        h, w = frame.shape[:2]
+        s = h / 1080.0
+        fs, ft = 0.9 * s, max(2, round(2 * s))
+
+        pick_box = self._pick["box"] if self._pick is not None else None
+        if draw_boxes:
+            for b in self._cin.get("boxes") or []:
+                x1, y1, x2, y2 = map(int, b["box"])
+                color = BOX_VALUE_COLORS.get(b["name"], (255, 0, 255))
+                is_pick = pick_box is not None and np.array_equal(b["box"], pick_box)
+                cv2.rectangle(frame, (x1, y1), (x2, y2), color, max(2, round((7 if is_pick else 2) * s)))
+                label = f"{b['name'].upper()}={b['value']} {b['conf']:.2f}" + (" READ" if is_pick else "")
+                (tw, th), base = cv2.getTextSize(label, FONT, fs, ft)
+                top = max(0, y1 - th - base - 8)
+                cv2.rectangle(frame, (x1, top), (x1 + tw + 8, top + th + base + 8), color, -1)
+                cv2.putText(frame, label, (x1 + 4, top + th + 4), FONT, fs, (255, 255, 255), ft, cv2.LINE_AA)
+
+        c = self.counter
+        lines = [
+            f"Frame {self.frame_no}   t={self._vtime()}",
+            f"read={self._pick['value'] if self._pick else '-'}  open_box={c.locked}  "
+            f"committed={c._committed}  sealed={c._last_sealed}",
+            f"total={c.total}",
+        ]
+        flash = self._count_flash
+        flash_on = flash is not None and self.frame_no - flash[0] < 2 * (getattr(self.tracker, "fps", 13) or 13)
+        if flash_on:
+            lines.append(f"+{flash[1]} {flash[2]} @ frame {flash[0]}")
+
+        pad = max(6, round(10 * s))
+        (_, th), base = cv2.getTextSize("Ag", FONT, fs, ft)
+        lh = th + base + pad
+        pw = max(cv2.getTextSize(t, FONT, fs, ft)[0][0] for t in lines) + 2 * pad
+        x0, y0 = pad, pad
+        y1 = y0 + lh * len(lines) + pad
+        roi = frame[y0:y1, x0:x0 + pw]
+        frame[y0:y1, x0:x0 + pw] = cv2.addWeighted(roi, 0.3, np.zeros_like(roi), 0.7, 0)
+        for i, t in enumerate(lines):
+            color = (0, 255, 0) if (flash_on and i == len(lines) - 1) else (255, 255, 255)
+            cv2.putText(frame, t, (x0 + pad, y0 + pad + th + i * lh), FONT, fs, color, ft, cv2.LINE_AA)
+
     def _draw_pick(self, frame):
         pick = self._pick
         if pick is not None:
             x1, y1, x2, y2 = map(int, pick["box"])
-            overlapping = pick["overlap"] >= self.pick_overlap_min
-            color = COLOR_ACTIVE if overlapping else COLOR_YELLOW
-            cv2.rectangle(frame, (x1, y1), (x2, y2), color, 6 if overlapping else 3)
+            color = COLOR_ACTIVE
+            cv2.rectangle(frame, (x1, y1), (x2, y2), color, 6)
 
-            label = f"YELLOW ov={pick['overlap']:.2f}" + (f" value={pick['value']}" if pick.get("value") is not None else "")
+            label = f"value={pick['value']}"
             # (counting is instant now: a box commits or corrects the moment it is read, no run-up to show)
             if self.counter.locked:
                 label += " (counted)"
@@ -941,7 +1004,11 @@ class FrameLogic:
     def _draw(self, frame, persons, towels, bwts, near, wobjs, objects, boxes, now):
         if self.overlay != "full":
             self._draw_minimal(frame, persons)
+            if self.box_debug:
+                self._draw_box_debug(frame)
             return
+        if self.box_debug:
+            self._draw_box_debug(frame, draw_boxes=False)   # "full" already draws the two/four boxes below
 
         self._draw_pick(frame)
 
@@ -980,28 +1047,20 @@ class FrameLogic:
             cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
 
         # Closed boxes (the counted class). With box_debug on, "two" and "four" (the box-count value
-        # classes) are drawn in their own bright colour, with the overlap ratio against the yellow
-        # person's box shown directly on the box: thick + "OK" when it clears pick_overlap_min (so it
-        # could be counted), thin otherwise (so it is invisible to the counter even though it is on screen).
-        y_box = None
-        if getattr(self, "box_debug", False):
-            ys_dbg = self._cin.get("yellow") or []
-            if ys_dbg:
-                y_box = max(ys_dbg, key=lambda d: d["conf"])["box"]
+        # classes) are drawn in their own bright colour. No person/overlap check feeds the count any
+        # more, so there is nothing to compare against here: the box that was actually READ this frame
+        # (self._pick, the highest-confidence countable box) is drawn thick, any other countable box
+        # visible at the same time is drawn thin.
+        pick_box = self._pick["box"] if self._pick is not None else None
         for b in boxes:
             x1, y1, x2, y2 = map(int, b["box"])
             lname = b["name"].lower()
             if getattr(self, "box_debug", False) and lname in BOX_VALUE_COLORS:
                 color = BOX_VALUE_COLORS[lname]
-                ov = _overlap_ratio(y_box, b["box"]) if y_box is not None else 0.0
-                ok = ov >= self.pick_overlap_min
-                cv2.rectangle(frame, (x1, y1), (x2, y2), color, 7 if ok else 2)
-                cv2.putText(frame, f"{b['name'].upper()} {b['conf']:.2f}  ov={ov:.2f}" + (" OK" if ok else " (too far from yellow)"),
+                is_pick = pick_box is not None and np.array_equal(b["box"], pick_box)
+                cv2.rectangle(frame, (x1, y1), (x2, y2), color, 7 if is_pick else 2)
+                cv2.putText(frame, f"{b['name'].upper()} {b['conf']:.2f}" + (" (read)" if is_pick else ""),
                             (x1, max(30, y1 - 10)), FONT, 0.9, color, 3)
-                if y_box is not None:
-                    yc = (int((y_box[0] + y_box[2]) / 2), int((y_box[1] + y_box[3]) / 2))
-                    bc = (int((x1 + x2) / 2), int((y1 + y2) / 2))
-                    cv2.line(frame, yc, bc, color, 2)
             else:
                 color = OBJECT_COLORS.get(lname, (0, 165, 255))
                 cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
