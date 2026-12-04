@@ -37,6 +37,13 @@ class PickCounter:
         self._committed = 0           # the value already counted for the box that is currently open
         self._last_sealed = None      # the value the PREVIOUS box sealed at; that exact value can't start the next box
 
+    def new_trolley(self):
+        """The trolley left the station: forget the open/sealed box, so the next trolley's first
+        reading is counted in full (e.g. a 4 adds 4). The running total is kept."""
+        self.locked = False
+        self._committed = 0
+        self._last_sealed = None
+
     def reset(self):
         pass   # nothing to reset: there is no run-up state any more (kept for compatibility)
 

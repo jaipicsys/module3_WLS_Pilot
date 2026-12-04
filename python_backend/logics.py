@@ -245,13 +245,24 @@ class FrameLogic:
         self.box_conf = bc.get("box_conf", 0.4)
         self.pick_overlap_min = bc.get("overlap_min", 0.1)
         self.box_debug = bool(bc.get("debug", False))
+        # Rule 1: a "two"/"four" box only counts when it sits INSIDE a trolley (share of the box's area
+        # inside the trolley box >= trolley_overlap_min); anything outside a trolley is a false detection.
+        # Rule 2: when no trolley has been in the station ROI for trolley_gone_seconds, the trolley has
+        # left: the counter state is reset, so the next trolley's first reading counts in full (4 -> +4).
+        self.trolley_name = str(bc.get("trolley_class", "Trolly_Box")).lower()
+        self.trolley_conf = bc.get("trolley_conf", 0.4)
+        self.trolley_overlap_min = bc.get("trolley_overlap_min", 0.5)
+        self.trolley_gone_s = bc.get("trolley_gone_seconds", 3)
+        self.count_roi = _poly(self.station["roi"]) if len(self.station.get("roi") or []) >= 3 else None
+        self._trolley_seen_frame = None   # last frame a trolley was inside the station ROI (None = none yet / gone)
+        self._trolley_present = False
 
         self.counter = PickCounter(
             overlap_frames=bc.get("overlap_frames", 5),
             release_s=bc.get("release_s", 2),
             max_value=max(self.box_values.values()) if self.box_values else None,
         )
-        self._cin = {"yellow": [], "boxes": []}
+        self._cin = {"yellow": [], "boxes": [], "trolleys": []}
         self._pick = None
         # ---- box-count debugging (box_count.debug = true): frame-numbered log + video annotation ----
         self.frame_no = -1            # 0-based index of the frame being processed (= source frame in every_frame mode)
@@ -274,7 +285,7 @@ class FrameLogic:
         self.detect_conf = min(
             self.det_conf, self.towel_conf,
             self.bwt_conf, self.near_conf, self.yellow_conf, self.box_conf,
-            self.wobj_conf,
+            self.wobj_conf, self.trolley_conf,
         )
 
         det_weights = resolve_model_path(op_cfg["model"])
@@ -293,6 +304,7 @@ class FrameLogic:
                             ("box_with_towel", [self.bwt_name]),
                             ("box_count person_class", [self.yellow_name]),
                             ("box_count box_classes", self.box_names),
+                            ("box_count trolley_class", [self.trolley_name]),
                             ("near_box_classes", self.near_names),
                             ("wrist_box_classes", self.wobj_names),
                             ("ignore_classes", self.ignore_names)):
@@ -335,7 +347,8 @@ class FrameLogic:
         print(f"[INFO] {camera_id}: operators "
               f"{ {k: v['logic_name'] for k, v in self.ops.items()} }, "
               f"bind after {self.bind_seconds}s in ROI, "
-              f"counting {self.box_names} on sight (no person/overlap check)")
+              f"counting {self.box_names} inside '{self.trolley_name}' (>= {self.trolley_overlap_min}), "
+              f"reset when no trolley in station ROI for {self.trolley_gone_s}s")
 
         # Keyed by P-ID label ("P2"). camera_worker may replace this dict on a
         # stream gap; entries are created on demand, so that is fine.
@@ -523,7 +536,7 @@ class FrameLogic:
 
         towels, bwts, near, wobjs = [], [], [], []
         objects, boxes_out = [], []
-        yellow, c_boxes = [], []
+        yellow, c_boxes, trolleys = [], [], []
         self.raw = []
 
         if len(classes) > 0:
@@ -544,6 +557,11 @@ class FrameLogic:
                     if conf >= self.yellow_conf:
                         yellow.append({"box": box, "conf": float(conf)})
                     continue
+
+                if lname == self.trolley_name and conf >= self.trolley_conf:
+                    cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+                    in_roi = self.count_roi is None or _inside(self.count_roi, (cx, cy))
+                    trolleys.append({"box": box, "conf": float(conf), "in_roi": in_roi})
 
                 drawn = False
 
@@ -566,7 +584,7 @@ class FrameLogic:
                 if not drawn and lname != self.bwt_name and conf >= self.det_conf:
                     objects.append({"name": name, "conf": float(conf), "box": box})
 
-        self._cin = {"yellow": yellow, "boxes": c_boxes}
+        self._cin = {"yellow": yellow, "boxes": c_boxes, "trolleys": trolleys}
 
         persons = self._assign_operators()
 
@@ -726,7 +744,32 @@ class FrameLogic:
         # No person check any more: ANY detected "two"/"four" box counts on its own, whoever (if anyone)
         # is holding it. If more than one countable box is visible in the same frame at once, the
         # highest-confidence detection is the one read (in practice only one is ever visible here).
-        boxes = self._cin["boxes"]
+        # Rule 2: trolley presence in the station ROI. A trolley missing for a few frames (detector
+        # flicker) is not "gone"; only trolley_gone_seconds without one resets the counter.
+        fps = getattr(self.tracker, "fps", None) or 13.0
+        roi_trolleys = [t for t in self._cin.get("trolleys") or [] if t["in_roi"]]
+        if roi_trolleys:
+            if not self._trolley_present:
+                self._trolley_present = True
+                if self.box_debug:
+                    print(f"[TROLLEY] {self.camera_id} frame={self.frame_no:06d} t={self._vtime()} "
+                          f"trolley IN station ROI (conf {max(t['conf'] for t in roi_trolleys):.2f})", flush=True)
+            self._trolley_seen_frame = self.frame_no
+        elif self._trolley_present and self.frame_no - self._trolley_seen_frame >= self.trolley_gone_s * fps:
+            self._trolley_present = False
+            c = self.counter
+            print(f"[TROLLEY] {self.camera_id} frame={self.frame_no:06d} t={self._vtime()} trolley LEFT station ROI "
+                  f"(last seen frame {self._trolley_seen_frame}) -> counter state reset "
+                  f"(was locked={c.locked} committed={c._committed} sealed={c._last_sealed}; total stays {c.total})",
+                  flush=True)
+            c.new_trolley()
+
+        # Rule 1: only boxes inside a trolley (that is in the ROI) count; the rest are drawn as ignored.
+        boxes, ignored = [], []
+        for b in self._cin["boxes"]:
+            r = max((_overlap_ratio(t["box"], b["box"]) for t in roi_trolleys), default=0.0)
+            b["in_trolley"] = r
+            (boxes if r >= self.trolley_overlap_min else ignored).append(b)
         pick = None
         if boxes:
             best = max(boxes, key=lambda b: b["conf"])
@@ -744,9 +787,12 @@ class FrameLogic:
             reason = "UPGRADE open box" if before[0] else "NEW box"
             self._count_flash = (self.frame_no, n, reason)
         if self.box_debug:
-            sig = (value, tuple(sorted(b["name"] for b in boxes)))
+            sig = (value, tuple(sorted(b["name"] for b in boxes)), tuple(sorted(b["name"] for b in ignored)))
             if n > 0 or sig != self._last_read_sig:
                 seen = ", ".join(f"{b['name']} {b['conf']:.2f}" for b in sorted(boxes, key=lambda b: -b["conf"]))
+                if ignored:
+                    seen += " | IGNORED outside trolley: " + ", ".join(
+                        f"{b['name']} {b['conf']:.2f} in={b['in_trolley']:.2f}" for b in ignored)
                 tag = f"COUNT +{n} ({self._count_flash[2]})" if n > 0 else "no count"
                 print(f"[BOXLOG] {self.camera_id} frame={self.frame_no:06d} t={self._vtime()} "
                       f"seen=[{seen}] read={value} | {tag} | "
@@ -904,13 +950,21 @@ class FrameLogic:
         fs, ft = 0.9 * s, max(2, round(2 * s))
 
         pick_box = self._pick["box"] if self._pick is not None else None
+        for t in self._cin.get("trolleys") or []:
+            x1, y1, x2, y2 = map(int, t["box"])
+            tc = (255, 255, 0) if t["in_roi"] else (128, 128, 128)
+            cv2.rectangle(frame, (x1, y1), (x2, y2), tc, max(2, round(3 * s)))
+            cv2.putText(frame, f"TROLLEY {t['conf']:.2f}" + ("" if t["in_roi"] else " (out of ROI)"),
+                        (x1 + 4, y2 - 8), FONT, fs, tc, ft, cv2.LINE_AA)
         if draw_boxes:
             for b in self._cin.get("boxes") or []:
                 x1, y1, x2, y2 = map(int, b["box"])
-                color = BOX_VALUE_COLORS.get(b["name"], (255, 0, 255))
+                inside = b.get("in_trolley", 0.0) >= self.trolley_overlap_min
+                color = BOX_VALUE_COLORS.get(b["name"], (255, 0, 255)) if inside else (128, 128, 128)
                 is_pick = pick_box is not None and np.array_equal(b["box"], pick_box)
                 cv2.rectangle(frame, (x1, y1), (x2, y2), color, max(2, round((7 if is_pick else 2) * s)))
-                label = f"{b['name'].upper()}={b['value']} {b['conf']:.2f}" + (" READ" if is_pick else "")
+                label = f"{b['name'].upper()}={b['value']} {b['conf']:.2f}" + (
+                    " READ" if is_pick else "" if inside else f" IGNORED (in trolley {b.get('in_trolley', 0.0):.2f})")
                 (tw, th), base = cv2.getTextSize(label, FONT, fs, ft)
                 top = max(0, y1 - th - base - 8)
                 cv2.rectangle(frame, (x1, top), (x1 + tw + 8, top + th + base + 8), color, -1)
@@ -921,7 +975,7 @@ class FrameLogic:
             f"Frame {self.frame_no}   t={self._vtime()}",
             f"read={self._pick['value'] if self._pick else '-'}  open_box={c.locked}  "
             f"committed={c._committed}  sealed={c._last_sealed}",
-            f"total={c.total}",
+            f"total={c.total}   trolley={'IN ROI' if self._trolley_present else 'none'}",
         ]
         flash = self._count_flash
         flash_on = flash is not None and self.frame_no - flash[0] < 2 * (getattr(self.tracker, "fps", 13) or 13)
