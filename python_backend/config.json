@@ -85,11 +85,21 @@
     "wrist_box_conf": 0.3,
     "pose_mode": "full_frame"
   },
+  "face_blur": {
+    "_note": "Blur heads in the output video (same method as Face_Blur/face_blur.py). Reuses the full-frame pose pass: no extra model.",
+    "enabled": true,
+    "det_conf": 0.15,
+    "kpt_conf": 0.4,
+    "pad": 1.0,
+    "ksize_factor": 0.5,
+    "hold_frames": 5,
+    "use_tracked_persons": true
+  },
   "videomae": {
     "_note": "VideoMAE action model as a second opinion for ACTIVE/IDLE. enabled=false keeps everything exactly as before. Use mode 'shadow' first (logs only), then 'fuse'. The 'preprocessing' values below must match how the model was trained (person_lib.py / common.py).",
     "enabled": false,
     "mode": "fuse",
-    "model": "models/person_multi_full_ts_cuda.pt",
+    "model": "/home/yasmin/EigenState/Activity_Identification/models/person_multi_full_ts_cuda.pt",
     "device": "auto",
     "classes": null,
     "idle_classes": ["background"],
@@ -104,7 +114,7 @@
     "square": true,
     "window_seconds": 2.0,
     "hop_seconds": 3.0,
-    "max_age_seconds": 3.0,
+    "max_age_seconds": 5.0,
     "time_source": "frames",
     "always_active_uses_videomae": true,
     "log_timeline": true

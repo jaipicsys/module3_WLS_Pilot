@@ -20,6 +20,7 @@ from config_utils import (
 from person_tracking import PersonTracker
 from track_people_osnet_frozen import pid_name as tp_name  # P3 for operators, I1 for inspection persons
 from track_people_osnet_frozen import iou_matrix as _iou_matrix
+from face_blur import FaceBlurrer
 
 ACTIVE = "active_work"
 IDLE = "idle"
@@ -190,6 +191,9 @@ class FrameLogic:
         self.debug_draw = cfg.get("debug_draw", False)
         # "minimal" (default): operator status boxes + units counter only. "full": every debug annotation.
         self.overlay = str(cfg.get("overlay", "minimal")).lower()
+        # Head blur on the output video (config.json -> "face_blur"); reuses the full-frame pose pass
+        self.face_blur = FaceBlurrer(CONFIG.get("face_blur", {}))
+        self._pose_all = None
         self.ignore_names = [n.lower() for n in cfg.get("ignore_classes", [])]
         self.draw = CONFIG.get("enable_display", False)
 
@@ -375,6 +379,7 @@ class FrameLogic:
         t1 = time.time()
         self._update_bindings(now)
 
+        self._pose_all = None
         persons, towels, bwts, near, wobjs, objects, boxes = self._detect(frame)
         t2 = time.time()
 
@@ -389,6 +394,10 @@ class FrameLogic:
 
         self._update_operators(persons, now)
         self._count_units(now)
+
+        if self.face_blur.enabled:
+            # after VideoMAE has taken its clean crops, before any annotation is drawn
+            frame = self.face_blur.apply(frame, self._pose_all, [t["box"] for t in self.tracks])
 
         if self.draw:
             self._draw(frame, persons, towels, bwts, near, wobjs, objects, boxes, now)
@@ -601,18 +610,29 @@ class FrameLogic:
     def _pose_full_frame(self, frame, persons):
         """operator_status.pose_mode = "full_frame": run the pose model once on the full frame and
         give each operator the pose whose box overlaps its tracked box best (IoU >= pose_match_iou)."""
-        if not persons:
+        blur = self.face_blur.enabled
+        if not persons and not blur:
             return
+        # With face blur on, the same pass also keeps low-confidence people (det_conf) for blurring;
+        # only detections >= pose_conf are matched to operators, exactly as before.
+        conf = min(self.pose_conf, self.face_blur.det_conf) if blur else self.pose_conf
         res = self.pose_model.predict(
-            frame, conf=self.pose_conf, device=self.device,
+            frame, conf=conf, device=self.device,
             half=self.half, verbose=False,
         )[0]
         if res.keypoints is None or res.boxes is None or len(res.boxes) == 0:
             return
         pb = res.boxes.xyxy.cpu().numpy().astype(np.float32)
+        pc = res.boxes.conf.cpu().numpy()
         kxy = res.keypoints.xy.cpu().numpy()
         kconf = (res.keypoints.conf.cpu().numpy() if res.keypoints.conf is not None
                  else np.ones(kxy.shape[:2], np.float32))
+        if blur:
+            self._pose_all = (pb, kxy, kconf)
+        keep = pc >= self.pose_conf
+        pb, kxy, kconf = pb[keep], kxy[keep], kconf[keep]
+        if not persons or len(pb) == 0:
+            return
         tb = np.array([p["box"] for p in persons], np.float32)
         ious = _iou_matrix(tb, pb)                      # persons x poses
         # greedy one-to-one: best overlaps first
@@ -852,7 +872,8 @@ class FrameLogic:
                 continue
 
             st.present_since = None
-            st.candidate = None  # an idle run must be seen continuously; restart it when they come back
+            # A frame or two without this P-ID (ID flicker) neither confirms nor cancels a pending idle;
+            # a real absence ends in AWAY, which clears it (_commit).
 
             # Not seen: hold the status for id_grace seconds (ID may come back).
             # AWAY then starts at the last time the P-ID was seen.
