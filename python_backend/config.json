@@ -15,7 +15,7 @@
   "record_retention_days": 7,
   "plant": "Unit 1 Textile",
   "rtsp_urls": {
-    "cam1": "/home/pranav/pranav_mishra/module3_WLS_Pilot/python_backend/packing_13fps.mp4"
+    "cam1": "/home/pranav/pranav_mishra/module3_WLS_Pilot/python_backend/packing_13fps_3x.mp4"
   },
   "file_playback": "every_frame",
   "file_target_fps": 13,
@@ -97,9 +97,9 @@
   },
   "videomae": {
     "_note": "VideoMAE action model as a second opinion for ACTIVE/IDLE. enabled=false keeps everything exactly as before. Use mode 'shadow' first (logs only), then 'fuse'. The 'preprocessing' values below must match how the model was trained (person_lib.py / common.py).",
-    "enabled": false,
+    "enabled": true,
     "mode": "fuse",
-    "model": "/home/yasmin/EigenState/Activity_Identification/models/person_multi_full_ts_cuda.pt",
+    "model": "/home/pranav/pranav_mishra/module3_WLS_Pilot/python_backend/models/person_multi_full_ts_cuda.pt",
     "device": "auto",
     "classes": null,
     "idle_classes": ["background"],
