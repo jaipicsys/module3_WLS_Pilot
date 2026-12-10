@@ -159,7 +159,7 @@ class PersonTracker:
         run_dir.mkdir(parents=True, exist_ok=True)
         self.run_dir = run_dir
         self.yaml_path = run_dir / f"{camera_id}_botsort.yaml"
-        tp.write_tracker_yaml(self.yaml_path, self.args, self.fps)
+        self._write_tracker_yaml()
 
         # wall-clock event log (one file per camera, appended)
         log_dir = Path(BASE_DIR) / "logs"
@@ -459,10 +459,19 @@ class PersonTracker:
         else:
             boxes, lids, confs, clss = np.zeros((0, 4), np.float32), [], np.zeros(0), []
 
+        # Pose model (e.g. yolo11s-pose.pt): keypoints of ALL people come from this same
+        # single inference, row k belongs to box k. Only passed through, never used for IDs.
+        kp = getattr(res, "keypoints", None)
+        if kp is not None and kp.data is not None and len(kp.data) == len(boxes) and len(boxes):
+            kpts = kp.data.cpu().numpy().astype(np.float32)          # (N, 17, 3): x, y, conf
+        else:
+            kpts = [None] * len(boxes)
+
         # Mirror the independent script: all detected people reach GlobalIDManager.
         # Apply Station ROI only to the returned tracks used by station/operator logic.
         fi = self.frame_idx
         stable = [self._track_class(int(l), int(c), fi) for l, c in zip(lids, clss)]
+
         # Inspection persons have their own ID pool (I1, I2 ...): the manager only ever gives a
         # track an ID of its own pool, so an inspection person can never receive a P-ID.
         groups = [1 if c in self.non_operator_classes else 0 for c in stable]
@@ -477,7 +486,7 @@ class PersonTracker:
         self.frame_idx += 1
 
         visible = []
-        for (lid, gid, state, d), box, cf, cl in zip(all_results, boxes, confs, stable):
+        for (lid, gid, state, d), box, cf, cl, kpt in zip(all_results, boxes, confs, stable, kpts):
             insp = cl in self.non_operator_classes
             inside = self.roi is None or self._in_roi(box)
             # Station logic only sees people inside the ROI - except inspection persons (always
@@ -487,7 +496,8 @@ class PersonTracker:
             visible.append(
                 {"gid": int(gid), "lid": int(lid), "state": state, "box": box,
                  "conf": float(cf), "app_dist": float(d), "fi": fi,
-                 "cls": cl, "inspection": insp, "outside": not inside}
+                 "cls": cl, "inspection": insp, "outside": not inside,
+                 "kpts": kpt}
             )
         self._debug_tracks = visible
         out = TrackList(visible)
@@ -549,6 +559,23 @@ class PersonTracker:
                 del self._cls_votes[k]
         return max(set(votes), key=lambda c: (list(votes).count(c), c == cls))
 
+    def _write_tracker_yaml(self):
+        """Standalone BoT-SORT yaml, then tracking.botsort keys from config.json on top
+        (e.g. appearance_thresh, match_thresh, proximity_thresh: fixed in the standalone writer)."""
+        tp.write_tracker_yaml(self.yaml_path, self.args, self.fps)
+        extra = CONFIG.get("tracking", {}).get("botsort", {})
+        if not extra:
+            return
+        lines = self.yaml_path.read_text().splitlines()
+        keys = {ln.split(":", 1)[0].strip(): i for i, ln in enumerate(lines) if ":" in ln}
+        for k, v in extra.items():
+            val = str(v) if not isinstance(v, bool) else ("True" if v else "False")
+            if k in keys:
+                lines[keys[k]] = f"{k}: {val}"
+            else:
+                lines.append(f"{k}: {val}")
+        self.yaml_path.write_text("\n".join(lines) + "\n")
+
     def set_source_fps(self, fps):
         """Use the same source-FPS rule as the standalone script."""
         try:
@@ -559,6 +586,6 @@ class PersonTracker:
             fps = 25.0
         self.fps = fps
         self.auto_fps = False
-        tp.write_tracker_yaml(self.yaml_path, self.args, self.fps)
+        self._write_tracker_yaml()
         if self.mgr is not None:
             self.mgr.fps = self.fps

@@ -11,30 +11,23 @@
   "record_scale": 0.5,
   "record_segment_minutes": 30,
   "record_codec": "MJPG",
-  "record_ext": "mkv",
+  "record_ext": "avi",
   "record_retention_days": 7,
   "plant": "Unit 1 Textile",
   "rtsp_urls": {
-    "cam1": "/home/pranav/pranav_mishra/module3_WLS_Pilot/python_backend/packing_13fps_3x.mp4"
+    "cam1": "/home/pranav/pranav_mishra/module3_WLS_Pilot/reid_standalone/107_OPERATION_13fps.mp4"
   },
   "file_playback": "every_frame",
   "file_target_fps": 13,
   "file_catch_up": true,
   "models_dir": "models",
-  "pose_model": "/home/pranav/pranav_mishra/module3_WLS_Pilot/python_backend/models/yolov8m-pose.pt",
-  "operations": {
-    "Packing": {
-      "model": "/home/pranav/pranav_mishra/module3_WLS_Pilot/python_backend/models/welspun_imvd_prsn_171126.pt",
-      "conf_thresh": 0.6
-    }
-  },
   "tracking": {
-    "person_model": "/home/pranav/pranav_mishra/module3_WLS_Pilot/python_backend/models/welspun_imvd_prsn_171126.pt",
+    "person_model": "/home/pranav/pranav_mishra/module3_WLS_Pilot/python_backend/models/yolo26m-pose.pt",
     "reid_model": "/home/pranav/pranav_mishra/module3_WLS_Pilot/python_backend/models/osnet_x1_0_msmt17.pt",
-    "max_ids": 12,
+    "max_ids": 20,
     "max_insp_ids": 6,
-    "person_classes": ["Person", "Inspection_Person"],
-    "non_operator_classes": ["Inspection_Person"],
+    "person_classes": ["person"],
+    "non_operator_classes": [],
     "show_outside_roi": false,
     "fps": 13,
     "bind_seconds": 5,
@@ -48,42 +41,33 @@
     "log_retention_days": 7,
     "overrides": {
       "gallery_mode": "frozen",
-      "learn_s": 240,
-      "gallery_size": 60,
+      "learn_s": 360,
+      "gallery_size": 80,
       "confirm_min_conf": 0.5,
       "swap_strong_margin": 0.25,
       "swap_votes": 3,
-      "refresh_every_s": 0
+      "refresh_every_s": 0,
+      "track_buffer_s": 6.0
+    },
+    "botsort": {
+      "appearance_thresh": 0.8
     },
     "roi_margin_px": 150,
     "auto_fps": false,
-    "single_pass": true
+    "single_pass": false
   },
   "operator_status": {
-    "person_conf": 0.3,
-    "pose_conf": 0.5,
-    "wrist_conf": 0.3,
-    "towel_class": "Towel",
-    "towel_conf": 0.3,
-    "towel_margin": 0.05,
-    "active_hold_seconds": 0,
-    "idle_confirm_seconds": 5,
-    "debounce_seconds": 0,
-    "away_seconds": 10,
-    "debug_draw": false,
-    "overlay": "minimal",
-    "ignore_classes": ["Inspection_Person"],
-    "box_with_towel_class": "box_with_towel",
-    "box_with_towel_conf": 0.3,
-    "box_overlap_min": 0.05,
-    "pose_min_keypoints": 6,
+    "_note": "Pose WORKING/IDLE for every P-ID in the station ROI. Keypoints come from the tracker's yolo11s-pose inference (no second pose model). motion = how far elbows/wrists moved over motion_window_seconds, relative to the shoulders, in torso lengths.",
     "pose_kp_conf": 0.4,
-    "near_box_classes": ["Closed_Box", "box_with_towel"],
-    "near_box_conf": 0.3,
-    "near_box_margin": 0.3,
-    "wrist_box_classes": ["box_with_towel", "Closed_Box"],
-    "wrist_box_conf": 0.3,
-    "pose_mode": "full_frame"
+    "motion_keypoints": [7, 8, 9, 10],
+    "motion_window_seconds": 2.0,
+    "motion_threshold": 0.15,
+    "motion_min_samples": 5,
+    "idle_confirm_seconds": 5,
+    "idle_reason": "Others",
+    "overlay": "minimal",
+    "show_skeleton": true,
+    "debug_motion": true
   },
   "face_blur": {
     "_note": "Blur heads in the output video (same method as Face_Blur/face_blur.py). Reuses the full-frame pose pass: no extra model.",
@@ -97,7 +81,7 @@
   },
   "videomae": {
     "_note": "VideoMAE action model as a second opinion for ACTIVE/IDLE. enabled=false keeps everything exactly as before. Use mode 'shadow' first (logs only), then 'fuse'. The 'preprocessing' values below must match how the model was trained (person_lib.py / common.py).",
-    "enabled": true,
+    "enabled": false,
     "mode": "fuse",
     "model": "/home/pranav/pranav_mishra/module3_WLS_Pilot/python_backend/models/person_multi_full_ts_cuda.pt",
     "device": "auto",
@@ -175,102 +159,7 @@
           "station_name": "Station 1",
           "camera": "cam1",
           "operation": "Packing",
-          "roi": [
-            [211, 524],
-            [1360, 294],
-            [1709, 429],
-            [1784, 689],
-            [1735, 872],
-            [1411, 758],
-            [622, 1073],
-            [297, 1069]
-          ],
-          "box_count": {
-            "person_class": "Yellow_Person",
-            "person_conf": 0.4,
-            "box_classes": { "two": 2, "four": 4 },
-            "box_conf": 0.6,
-            "overlap_min": 0.1,
-            "overlap_frames": 5,
-            "release_s": 2,
-            "trolley_class": "Trolly_Box",
-            "trolley_conf": 0.4,
-            "trolley_overlap_min": 0.5,
-            "trolley_gone_seconds": 3,
-            "debug": true
-          },
-          "operators": {
-            "OP1": {
-              "enabled": true,
-              "logic": "wrist_on_towel",
-              "roi": [
-                [444, 484],
-                [470, 746],
-                [664, 682],
-                [586, 453]
-              ]
-            },
-            "OP2": {
-              "enabled": true,
-              "logic": "wrist_on_towel",
-              "roi": [
-                [476, 716],
-                [540, 1059],
-                [775, 1004],
-                [661, 623]
-              ]
-            },
-            "OP3": {
-              "enabled": true,
-              "logic": "wrist_on_towel_or_box",
-              "roi": [
-                [745, 645],
-                [819, 979],
-                [1168, 885],
-                [1041, 557]
-              ]
-            },
-            "OP4": {
-              "enabled": true,
-              "logic": "wrist_on_towel_or_box",
-              "roi": [
-                [608, 429],
-                [687, 664],
-                [917, 576],
-                [753, 354]
-              ]
-            },
-            "OP5": {
-              "enabled": true,
-              "logic": "box_with_towel_overlap",
-              "roi": [
-                [861, 428],
-                [1167, 354],
-                [1166, 562],
-                [904, 620]
-              ]
-            },
-            "OP6": {
-              "enabled": true,
-              "logic": "always_active",
-              "roi": [
-                [1504, 623],
-                [1576, 896],
-                [1860, 800],
-                [1705, 535]
-              ]
-            },
-            "OP7": {
-              "enabled": true,
-              "logic": "always_active",
-              "roi": [
-                [1033, 379],
-                [1297, 306],
-                [1493, 656],
-                [1134, 779]
-              ]
-            }
-          }
+          "roi": [[475, 975], [2343, 465], [2682, 672], [2685, 1510], [639, 1513], [475, 973]]
         }
       }
     }
