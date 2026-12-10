@@ -59,6 +59,7 @@ def parse_args(argv=None):
     ap.add_argument("--label-scale", type=float, default=1.0, help="size of the ID labels and box lines (1.5 = a third bigger)")
     ap.add_argument("--scale", type=float, default=1.0, help="shrink the written video further (0.5 = half of the canvas)")
     ap.add_argument("--no-video", action="store_true", help="do not write the overlay video")
+    ap.add_argument("--no-pose", action="store_true", help="do not draw skeletons (when --weights is a pose model)")
     ap.add_argument("--show", action="store_true", help="show the video while running (q = stop)")
     ap.add_argument("--log-every", type=int, default=200, help="progress line every N frames")
     return ap.parse_args(argv)
@@ -99,6 +100,26 @@ def find_file(name, models_dir):
         if cand.exists():
             return str(cand.resolve())
     return None
+
+
+SKELETON = [(15, 13), (13, 11), (16, 14), (14, 12), (11, 12), (5, 11), (6, 12), (5, 6), (5, 7), (6, 8),
+            (7, 9), (8, 10), (1, 2), (0, 1), (0, 2), (1, 3), (2, 4), (3, 5), (4, 6)]   # COCO 17 keypoints
+
+
+def draw_pose(vis, tracks, s, cv2, kp_conf=0.4):
+    """Skeleton of every tracked person, from the keypoints of the same single YOLO-pose inference."""
+    k = max(1.0, vis.shape[1] / 1920.0)
+    for t in tracks:
+        kp = t.get("kpts")
+        if kp is None or t.get("outside"):
+            continue
+        pts = [(int(round(x * s)), int(round(y * s))) if c >= kp_conf else None for x, y, c in kp]
+        for a, b in SKELETON:
+            if a < len(pts) and b < len(pts) and pts[a] and pts[b]:
+                cv2.line(vis, pts[a], pts[b], (255, 200, 0), max(1, int(round(2 * k))), cv2.LINE_AA)
+        for i, p in enumerate(pts):
+            if p:
+                cv2.circle(vis, p, max(2, int(round(4 * k))), (0, 0, 255) if i in (9, 10) else (0, 255, 0), -1)  # wrists red
 
 
 def draw_tracks(vis, tracks, s, tp, cv2, np, trails, mgr, label_scale, trail_len):
@@ -226,6 +247,8 @@ def main(argv=None):
                     sc, vis = 1.0, frame
                 if roi_pts is not None:
                     cv2.polylines(vis, [np.round(roi_pts * sc).astype(np.int32).reshape(-1, 1, 2)], True, (255, 255, 0), max(2, int(round(3 * max(1.0, vis.shape[1] / 1920.0)))))
+                if not a.no_pose:
+                    draw_pose(vis, tracks, sc, cv2)
                 draw_tracks(vis, tracks, sc, tp, cv2, np, trails, tracker.mgr, a.label_scale, trail_len)
                 tracker.draw_debug(vis, [dict(t, box=np.asarray(t["box"], np.float32) * sc) for t in tracks])
                 shown = cv2.resize(vis, None, fx=a.scale, fy=a.scale, interpolation=cv2.INTER_AREA) if a.scale != 1.0 else vis

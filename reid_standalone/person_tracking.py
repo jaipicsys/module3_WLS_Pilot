@@ -434,6 +434,14 @@ class PersonTracker:
         else:
             boxes, lids, confs, clss = np.zeros((0, 4), np.float32), [], np.zeros(0), []
 
+        # Pose model (e.g. yolo11s-pose.pt): keypoints of ALL people come from this same
+        # single inference, row k belongs to box k. Only passed through, never used for IDs.
+        kp = getattr(res, "keypoints", None)
+        if kp is not None and kp.data is not None and len(kp.data) == len(boxes) and len(boxes):
+            kpts = kp.data.cpu().numpy().astype(np.float32)          # (N, 17, 3): x, y, conf
+        else:
+            kpts = [None] * len(boxes)
+
         # Mirror the independent script: all detected people reach GlobalIDManager.
         # Apply Station ROI only to the returned tracks used by station/operator logic.
         fi = self.frame_idx
@@ -452,7 +460,7 @@ class PersonTracker:
         self.frame_idx += 1
 
         visible = []
-        for (lid, gid, state, d), box, cf, cl in zip(all_results, boxes, confs, stable):
+        for (lid, gid, state, d), box, cf, cl, kpt in zip(all_results, boxes, confs, stable, kpts):
             insp = cl in self.non_operator_classes
             inside = self.roi is None or self._in_roi(box)
             # Station logic only sees people inside the ROI - except inspection persons (always
@@ -462,7 +470,8 @@ class PersonTracker:
             visible.append(
                 {"gid": int(gid), "lid": int(lid), "state": state, "box": box,
                  "conf": float(cf), "app_dist": float(d), "fi": fi,
-                 "cls": cl, "inspection": insp, "outside": not inside}
+                 "cls": cl, "inspection": insp, "outside": not inside,
+                 "kpts": kpt}
             )
         self._debug_tracks = visible
         return visible
