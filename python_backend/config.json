@@ -24,7 +24,7 @@
   "tracking": {
     "person_model": "/home/pranav/pranav_mishra/module3_WLS_Pilot/python_backend/models/yolo26m-pose.pt",
     "reid_model": "/home/pranav/pranav_mishra/module3_WLS_Pilot/python_backend/models/osnet_x1_0_msmt17.pt",
-    "max_ids": 20,
+    "max_ids": 25,
     "max_insp_ids": 6,
     "person_classes": ["person"],
     "non_operator_classes": [],
@@ -159,7 +159,7 @@
           "station_name": "Station 1",
           "camera": "cam1",
           "operation": "Packing",
-          "roi": [[475, 975], [2343, 465], [2682, 672], [2685, 1510], [639, 1513], [475, 973]]
+          "roi": [[1653, 301], [2685, 551], [2674, 1505], [551, 1505], [252, 720], [1653, 298]]
         }
       }
     }

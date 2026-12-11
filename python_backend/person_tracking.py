@@ -199,7 +199,7 @@ class PersonTracker:
         self.model.track(_dummy, persist=True, tracker=str(self.yaml_path),
                          classes=self.person_classes, conf=self.args.conf,
                          imgsz=self.args.imgsz, device=self.device,
-                         half=self.half, verbose=False,
+                         quantize=16 if self.half else 32, verbose=False,
                          agnostic_nms=len(self.person_classes) > 1)
         self.encoder(_dummy, np.array([[100, 100, 200, 400]], np.float32))
         _pred = getattr(self.model, "predictor", None)
@@ -436,7 +436,7 @@ class PersonTracker:
             res = self.model.track(
                 frame, persist=True, tracker=str(self.yaml_path),
                 classes=self._pass_classes, conf=min(self.args.conf, self._obj_conf),
-                imgsz=self.args.imgsz, device=self.device, half=self.half, verbose=False,
+                imgsz=self.args.imgsz, device=self.device, quantize=16 if self.half else 32, verbose=False,
                 agnostic_nms=False,
             )[0]
             objects = self._split_out
@@ -445,7 +445,7 @@ class PersonTracker:
             res = self.model.track(
                 frame, persist=True, tracker=str(self.yaml_path),
                 classes=self.person_classes, conf=self.args.conf, imgsz=self.args.imgsz,
-                device=self.device, half=self.half, verbose=False,
+                device=self.device, quantize=16 if self.half else 32, verbose=False,
                 # one human can be detected as two classes: keep only the stronger box
                 agnostic_nms=len(self.person_classes) > 1,
             )[0]
