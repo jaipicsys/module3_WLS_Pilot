@@ -4,6 +4,7 @@
 *.db-shm
 *.sqlite
 *.sqlite3
+*.txt
 
 # Python cache
 __pycache__/
