@@ -1,31 +1,29 @@
 """
-Station logic: who is WORKING (ACTIVE) or IDLE, from pose -- same tracking as reid_standalone.
+Station logic: operator utilisation = ACTIVE / IDLE / AWAY per P-ID.
 
-  * People + pose come from ONE yolo11s-pose inference per frame inside PersonTracker (tracking.person_model):
-    each track carries its 17 COCO keypoints ("kpts"). No second pose model, no per-operator crops.
-  * Every P-ID inside the station ROI is an operator of its own (operator_id = "P3" in the DB). There are no
-    seat ROIs / binding any more.
-  * WORKING vs IDLE = arm motion: how far the elbows and wrists moved over the last motion_window_seconds,
-    measured relative to the shoulders (so walking alone is not "working") and divided by the person's torso
-    length (so near and far people are judged alike).
-        motion >= motion_threshold  -> ACTIVE at once
-        motion <  motion_threshold  -> IDLE, but only after idle_confirm_seconds of continuous stillness
-        too few good keypoints      -> no decision this frame, the current status is held
-  * Not seen: the status is held for id_grace_seconds, then AWAY from the moment the P-ID was last seen.
-  * Optional (off by default): VideoMAE (videomae_service.py). Unit counting is not part of this logic for now.
+  * People + pose come from ONE pose-model inference per frame inside PersonTracker (tracking.person_model):
+    each track carries its 17 COCO keypoints ("kpts"). Every P-ID inside the station ROI is an operator of its
+    own (operator_id = "P3" in the DB).
+  * Towels come from a second, small detector (operator_status.towel_model, classes towel / packed_towel).
+  * ACTIVE = a wrist is on a towel: the wrist keypoint, or the hand point just beyond it (along the forearm),
+    lies inside a towel / packed_towel box (slightly enlarged). ACTIVE is set at once.
+  * IDLE   = no wrist on a towel for idle_confirm_seconds (10 s) in a row while inside the station ROI.
+  * AWAY   = the operator is seen OUTSIDE the station ROI (for away_confirm_seconds), or not seen at all for
+             id_grace_seconds. The AWAY row starts when they left.
+  * Optional (off by default): VideoMAE (videomae_service.py).
 """
 import time
-from collections import deque
 from datetime import datetime
 import re
 
 import cv2
 import numpy as np
 import torch
+from ultralytics import YOLO
 
 import operator_db
 import videomae_service
-from config_utils import CONFIG, find_station_for_camera, get_shift_and_break
+from config_utils import CONFIG, find_station_for_camera, get_shift_and_break, resolve_model_path
 from face_blur import FaceBlurrer
 from person_tracking import PersonTracker
 from track_people_osnet_frozen import pid_name as tp_name
@@ -38,15 +36,17 @@ REASON_AWAY = "Away"
 FONT = cv2.FONT_HERSHEY_SIMPLEX
 COLOR_ACTIVE = (0, 200, 0)
 COLOR_IDLE = (0, 165, 255)
+COLOR_AWAY = (128, 128, 128)
 COLOR_PENDING = (200, 200, 200)
 COLOR_TRACK = (160, 160, 160)
 COLOR_ROI = (255, 255, 0)
+COLOR_TOWEL = (255, 0, 255)
 
 # COCO keypoints
-L_SHOULDER, R_SHOULDER, L_HIP, R_HIP = 5, 6, 11, 12
 SKELETON = [(15, 13), (13, 11), (16, 14), (14, 12), (11, 12), (5, 11), (6, 12), (5, 6), (5, 7), (6, 8),
             (7, 9), (8, 10), (1, 2), (0, 1), (0, 2), (1, 3), (2, 4), (3, 5), (4, 6)]
 WRISTS = (9, 10)
+ARMS = ((7, 9), (8, 10))        # (elbow, wrist) left / right
 
 _UNSET = object()
 
@@ -65,8 +65,13 @@ class OperatorState:
         self.candidate_since = None
         self.last_seen = None
         self.present_since = None
-        self.motion = None          # last motion value (for the overlay / log)
-        self.hist = deque()         # (t, rel joint xy (J,2) with NaN for weak points, torso length)
+        self.present_tv = None      # clock time (tv) this stretch inside the ROI began
+        self.last_touch = None      # clock time (tv) a wrist was last on a towel (or the idle timer start)
+        self.outside_since = None   # (tv, wall time) first seen outside the station ROI in this stretch
+        self.touch = False          # wrist on a towel in the latest frame (overlay / log)
+        self.last_seen_tv = None    # clock time (tv) last seen anywhere
+        self.at_exit = False        # last seen walking at the edge of the station ROI / frame
+        self.feet = []              # (tv, x, y) recent foot positions (walking check)
 
 
 class FrameLogic:
@@ -79,15 +84,21 @@ class FrameLogic:
 
         cfg = CONFIG.get("operator_status", {})
         self.kp_conf = cfg.get("pose_kp_conf", 0.4)
-        self.motion_kpts = list(cfg.get("motion_keypoints", [7, 8, 9, 10]))   # elbows + wrists
-        self.motion_window = cfg.get("motion_window_seconds", 2.0)
-        self.motion_thr = cfg.get("motion_threshold", 0.15)
-        self.min_samples = cfg.get("motion_min_samples", 5)
-        self.idle_confirm = cfg.get("idle_confirm_seconds", 5)
+        self.idle_confirm = cfg.get("idle_confirm_seconds", 10)
+        self.away_confirm = cfg.get("away_confirm_seconds", 2)
+        # Leaving the station often means leaving the camera view: somebody last seen within exit_margin_px of
+        # the station ROI border (or the frame border) who then vanishes is AWAY after away_confirm_seconds.
+        # Vanishing in the middle of the station (hidden behind somebody) still waits id_grace_seconds.
+        self.exit_margin = cfg.get("exit_margin_px", 250)
+        self.exit_move = cfg.get("exit_move_px", 80)       # ... and walking: feet moved this much in 1.5 s
         self.idle_reason = cfg.get("idle_reason", "Others")
+        self.towel_conf = cfg.get("towel_conf", 0.25)
+        self.towel_imgsz = cfg.get("towel_imgsz", 960)
+        self.towel_margin = cfg.get("towel_box_margin", 0.10)   # enlarge each towel box by this share of its size
+        self.hand_extend = cfg.get("hand_extend", 0.35)         # hand point = wrist + this x (wrist - elbow)
         self.overlay = str(cfg.get("overlay", "minimal")).lower()
         self.show_skeleton = bool(cfg.get("show_skeleton", True))
-        self.debug_motion = bool(cfg.get("debug_motion", True))
+        self.show_towels = bool(cfg.get("show_towels", True))
         self.draw = CONFIG.get("enable_display", False)
         self.face_blur = FaceBlurrer(CONFIG.get("face_blur", {}))
 
@@ -104,21 +115,35 @@ class FrameLogic:
         # Same tracker as reid_standalone/run_video.py: PersonTracker(camera, device, half, roi=station ROI)
         roi = self.station.get("roi")
         self.tracker = PersonTracker(camera_id, self.device, self.half, roi=roi)
+        self.tracker.keep_outside = True          # tracks outside the ROI come back flagged: needed for AWAY
         self.station_roi = self.tracker.roi
         self.tracks = []
 
+        # Towel detector (towel / packed_towel)
+        if not cfg.get("towel_model"):
+            raise ValueError("operator_status.towel_model is not set in config.json")
+        self.towel_model = YOLO(resolve_model_path(cfg["towel_model"]))
+        names = {int(k): str(v) for k, v in self.towel_model.names.items()}
+        want = cfg.get("towel_classes", ["towel", "packed_towel"])
+        self.towel_classes = [k for k, v in names.items() if v in want or k in want]
+        self.towel_names = names
+        self.towel_model(np.zeros((640, 640, 3), np.uint8), imgsz=self.towel_imgsz, device=self.device,
+                         verbose=False)                                       # warm-up
+        self.towels = np.zeros((0, 6), np.float32)                            # x1 y1 x2 y2 conf cls
+
         self.state = {}             # "P3" -> OperatorState
-        # Clock for the motion window / idle confirmation: "wall" (live camera) or "video" (frame_no / fps).
-        # camera_worker sets "video" for an every_frame file test, so 2 s / 5 s mean video seconds even when
-        # processing is slower than real time. Database times always stay on the wall clock.
+        # Clock for idle / away confirmation: "wall" (live camera) or "video" (frame_no / fps). camera_worker
+        # sets "video" for an every_frame file test, so 10 s means video seconds even when processing is slower
+        # than real time. Database times always stay on the wall clock.
         self.clock = "wall"
         self.frame_no = -1
         self._shift_id = _UNSET
         self._shift_checked = 0.0
 
-        print(f"[INFO] {camera_id}: pose WORKING/IDLE for every P-ID in the station ROI - motion of keypoints "
-              f"{self.motion_kpts} over {self.motion_window}s >= {self.motion_thr} x torso -> ACTIVE, "
-              f"IDLE after {self.idle_confirm}s still")
+        print(f"[INFO] {camera_id}: utilisation per P-ID - ACTIVE = wrist on "
+              f"{[names[c] for c in self.towel_classes]} (conf >= {self.towel_conf}), IDLE after "
+              f"{self.idle_confirm}s without, AWAY = outside the station ROI ({self.away_confirm}s) "
+              f"or unseen {self.id_grace}s")
 
         self.vm = videomae_service.attach(camera_id, always_active_ops=[],
                                           fps_source=lambda: (self.tracker.frame_idx, self.tracker.fps))
@@ -131,33 +156,37 @@ class FrameLogic:
         self._check_shift(now)
 
         self.tracks = tracks if tracks is not None else self.tracker.update(frame)
-        persons = [
-            {"key": f"P{t['gid']}", "op": f"P{t['gid']}", "gid": t["gid"], "box": t["box"], "kpts": t.get("kpts")}
-            for t in self.tracks
-            if t["gid"] > 0 and not t.get("outside") and not t.get("inspection")
-        ]
-        tv = self.frame_no / float(self.tracker.fps or 13.0) if self.clock == "video" else now
-        for p in persons:
-            st = self.state.setdefault(p["key"], OperatorState())
-            p["motion"] = self._motion(st, p, tv)
+        persons, outside = [], []
+        for t in self.tracks:
+            if t["gid"] <= 0 or t.get("inspection"):
+                continue
+            p = {"key": f"P{t['gid']}", "op": f"P{t['gid']}", "gid": t["gid"], "box": t["box"],
+                 "kpts": t.get("kpts")}
+            (outside if t.get("outside") else persons).append(p)
 
+        self._frame_hw = frame.shape[:2]
+        self.towels = self._detect_towels(frame)                 # clean frame: before blur / drawing
+        for p in persons:
+            p["touch"], p["touch_pts"] = self._wrist_on_towel(p)
+
+        tv = self.frame_no / float(self.tracker.fps or 13.0) if self.clock == "video" else now
         if self.vm is not None:
-            self.vm.observe(frame, persons, now)       # clean crops: before blur / drawing
+            self.vm.observe(frame, persons, now)
             self.vm.fuse(persons, now)
 
-        self._update_operators(persons, now, tv)
+        self._update_operators(persons, outside, now, tv)
         t1 = time.time()
 
         if self.face_blur.enabled:
             frame = self.face_blur.apply(frame, self._pose_for_blur(), [t["box"] for t in self.tracks])
 
         if self.draw:
-            self._draw(frame, persons)
+            self._draw(frame, persons, outside, tv)
         t2 = time.time()
 
         self._tn = getattr(self, "_tn", 0) + 1
         if self._tn % 100 == 0:
-            print(f"[TIME] cam={self.camera_id} status={1000 * (t1 - t0):.0f}ms "
+            print(f"[TIME] cam={self.camera_id} towels+status={1000 * (t1 - t0):.0f}ms "
                   f"blur+draw={1000 * (t2 - t1):.0f}ms")
         return frame
 
@@ -192,93 +221,129 @@ class FrameLogic:
             self._shift_id = sid
             self.reset_identities()
 
-    # ---------------------------------------------------------------- pose -> motion
-    def _motion(self, st, p, now):
-        """Arm motion over the last motion_window seconds, in torso lengths. None = not enough pose."""
+    # ---------------------------------------------------------------- towels + wrists
+    def _detect_towels(self, frame):
+        r = self.towel_model(frame, imgsz=self.towel_imgsz, conf=self.towel_conf, classes=self.towel_classes,
+                             device=self.device, verbose=False)[0]
+        if r.boxes is None or not len(r.boxes):
+            return np.zeros((0, 6), np.float32)
+        return np.concatenate([r.boxes.xyxy.cpu().numpy(), r.boxes.conf.cpu().numpy()[:, None],
+                               r.boxes.cls.cpu().numpy()[:, None]], axis=1).astype(np.float32)
+
+    def _wrist_on_towel(self, p):
+        """(touching, [points that touch]). A point touches when it lies inside a towel box enlarged by
+        towel_box_margin. Points: each visible wrist, and the hand point just beyond it along the forearm
+        (the keypoint is the wrist joint; the hand holding the towel is a little further)."""
         kp = p.get("kpts")
-        if kp is not None:
-            kp = np.asarray(kp, np.float32)
-            ok = kp[:, 2] >= self.kp_conf
-            sh = [kp[i, :2] for i in (L_SHOULDER, R_SHOULDER) if ok[i]]
-            if sh:
-                ref = np.mean(sh, axis=0)
-                torsos = [np.hypot(*(kp[s, :2] - kp[h, :2])) for s, h in ((L_SHOULDER, L_HIP), (R_SHOULDER, R_HIP))
-                          if ok[s] and ok[h]]
-                x1, y1, x2, y2 = p["box"]
-                torso = float(np.mean(torsos)) if torsos else 0.35 * float(y2 - y1)
-                rel = np.full((len(self.motion_kpts), 2), np.nan, np.float32)
-                for j, k in enumerate(self.motion_kpts):
-                    if ok[k]:
-                        rel[j] = kp[k, :2] - ref
-                if not np.isnan(rel).all() and torso > 1:
-                    st.hist.append((now, rel, torso))
-        while st.hist and now - st.hist[0][0] > self.motion_window:
-            st.hist.popleft()
-        if len(st.hist) < self.min_samples:
-            st.motion = None
-            return None
-        rels = np.stack([h[1] for h in st.hist])              # (T, J, 2)
-        torso = float(np.median([h[2] for h in st.hist]))
-        best = 0.0
-        for j in range(rels.shape[1]):
-            pts = rels[:, j]
-            pts = pts[~np.isnan(pts).any(axis=1)]
-            if len(pts) >= 3:
-                best = max(best, float(np.ptp(pts, axis=0).max()))
-        st.motion = best / torso
-        return st.motion
+        if kp is None or not len(self.towels):
+            return False, []
+        kp = np.asarray(kp, np.float32)
+        pts = []
+        for e, w in ARMS:
+            if kp[w, 2] < self.kp_conf:
+                continue
+            W = kp[w, :2]
+            pts.append(W)
+            if self.hand_extend > 0 and kp[e, 2] >= self.kp_conf:
+                pts.append(W + self.hand_extend * (W - kp[e, :2]))
+        if not pts:
+            return False, []
+        b = self.towels[:, :4]
+        mx = self.towel_margin * (b[:, 2] - b[:, 0])
+        my = self.towel_margin * (b[:, 3] - b[:, 1])
+        hits = []
+        for q in pts:
+            inside = ((q[0] >= b[:, 0] - mx) & (q[0] <= b[:, 2] + mx) &
+                      (q[1] >= b[:, 1] - my) & (q[1] <= b[:, 3] + my))
+            if inside.any():
+                hits.append(q)
+        return bool(hits), hits
 
     # ---------------------------------------------------------------- active / idle / away
-    def _update_operators(self, persons, now, tv):
-        """now = wall time (DB rows, id grace), tv = clock of the motion window / idle confirmation."""
+    def _at_exit(self, st, box, tv):
+        """Walking out: the box touches the frame border, or the feet are within exit_margin_px of the station
+        ROI border AND moved at least exit_move_px in the last 1.5 s (a worker standing at the back of the table
+        who is hidden for a moment is not walking, so is not taken as leaving)."""
+        x1, y1, x2, y2 = [float(v) for v in box]
+        fx, fy = (x1 + x2) / 2, y2
+        st.feet.append((tv, fx, fy))
+        while st.feet and tv - st.feet[0][0] > 1.5:
+            st.feet.pop(0)
+        H, W = getattr(self, "_frame_hw", (None, None))
+        if W is not None and (x1 <= 5 or y1 <= 5 or x2 >= W - 5 or y2 >= H - 5):
+            return True
+        if self.station_roi is None:
+            return False
+        if cv2.pointPolygonTest(self.station_roi, (fx, fy), True) >= self.exit_margin:
+            return False
+        moved = max(np.hypot(fx - x, fy - y) for _, x, y in st.feet)
+        return moved >= self.exit_move
+
+    def _update_operators(self, persons, outside, now, tv):
+        """now = wall time (DB rows, id grace), tv = clock of the idle / away confirmation."""
         seen = set()
-        for p in persons:
+        for p in persons:                                    # inside the station ROI
             key = p["key"]
             seen.add(key)
             st = self.state.setdefault(key, OperatorState())
             if st.present_since is None:
                 st.present_since = now
             st.last_seen = now
-            m = p["motion"]
-            if m is None:
-                continue                                   # no reliable pose: hold the current status
-            active = m >= self.motion_thr
+            st.last_seen_tv = tv
+            st.at_exit = self._at_exit(st, p["box"], tv)
+            st.outside_since = None
+            st.touch = p["touch"]
+            active = p["touch"]
+            if st.present_tv is None:                        # (re)entered the station ROI
+                st.present_tv = tv
+                if st.last_touch is None or st.status in (None, AWAY):
+                    st.last_touch = tv                       # idle timer starts when they come in
             if self.vm is not None:
                 active = self.vm.combine(p, active, now)
-            self._update_status(key, st, ACTIVE if active else IDLE, now, tv)
+            if active:
+                st.last_touch = tv
+                if st.status != ACTIVE:
+                    self._commit(key, st, ACTIVE, now)
+                continue
+            if st.status != IDLE and tv - st.last_touch >= self.idle_confirm:
+                self._commit(key, st, IDLE, now)
 
-        for key, st in self.state.items():
+        for p in outside:                                    # known operator seen outside the station ROI
+            key = p["key"]
+            seen.add(key)
+            st = self.state.setdefault(key, OperatorState())
+            st.last_seen = now
+            st.last_seen_tv = tv
+            st.at_exit = True
+            st.present_since = None
+            st.present_tv = None
+            st.touch = False
+            if st.outside_since is None:
+                st.outside_since = (tv, now)
+            if st.status not in (None, AWAY) and tv - st.outside_since[0] >= self.away_confirm:
+                self._commit(key, st, AWAY, st.outside_since[1])
+
+        for key, st in self.state.items():                   # not seen at all
             if key in seen:
                 continue
             st.present_since = None
-            st.candidate = None
-            st.hist.clear()
-            if (st.last_seen is not None and now - st.last_seen >= self.id_grace
-                    and st.status is not None and st.status != AWAY):
+            st.present_tv = None
+            st.touch = False
+            if st.last_seen is None or st.status in (None, AWAY):
+                continue
+            walked_out = st.at_exit and st.last_seen_tv is not None and tv - st.last_seen_tv >= self.away_confirm
+            if walked_out or now - st.last_seen >= self.id_grace:
+                st.away_why = "left the station" if walked_out else f"not seen {self.id_grace}s"
                 self._commit(key, st, AWAY, st.last_seen)
-
-    def _update_status(self, key, st, raw, now, tv):
-        """ACTIVE is committed at once; IDLE only after idle_confirm seconds of continuous idle frames."""
-        if raw == ACTIVE:
-            st.candidate = None
-            if st.status != ACTIVE:
-                self._commit(key, st, ACTIVE, now)
-            return
-        if st.status == IDLE:
-            st.candidate = None
-            return
-        if st.candidate != IDLE:
-            st.candidate, st.candidate_since = IDLE, tv
-            return
-        if tv - st.candidate_since >= self.idle_confirm:
-            self._commit(key, st, IDLE, now)
 
     def _commit(self, key, st, state, start_ts):
         if st.since is not None:
             start_ts = max(start_ts, st.since)
-        m = f"{st.motion:.2f}" if st.motion is not None else "-"
+        why = ("wrist on towel" if state == ACTIVE else
+               f"no wrist on towel for {self.idle_confirm}s" if state == IDLE else
+               "outside station ROI" if st.outside_since is not None else getattr(st, "away_why", "not seen"))
         print(f"[STATUS] {self.camera_id} frame={self.frame_no:06d} t={self._vtime()} {key}: "
-              f"{st.status} -> {state} (motion {m}, threshold {self.motion_thr})", flush=True)
+              f"{st.status} -> {state} ({why})", flush=True)
         reason = REASON_AWAY if state == AWAY else self.idle_reason if state == IDLE else None
         try:
             if st.segment_id is not None:
@@ -331,9 +396,18 @@ class FrameLogic:
             return COLOR_ACTIVE, "ACTIVE"
         if st is not None and st.status == IDLE:
             return COLOR_IDLE, "IDLE"
+        if st is not None and st.status == AWAY:
+            return COLOR_AWAY, "AWAY"
         return COLOR_PENDING, "..."
 
-    def _draw(self, frame, persons):
+    def _label(self, frame, x1, y1, text, color, s, fs, ft, pad):
+        (tw, th), base = cv2.getTextSize(text, FONT, fs, ft)
+        bh = th + base + 2 * pad
+        top = y1 - bh if y1 - bh >= 0 else y1
+        cv2.rectangle(frame, (x1, top), (x1 + tw + 2 * pad, top + bh), color, -1)
+        cv2.putText(frame, text, (x1 + pad, top + pad + th), FONT, fs, (0, 0, 0), ft, cv2.LINE_AA)
+
+    def _draw(self, frame, persons, outside, tv):
         h, w = frame.shape[:2]
         s = h / 1080.0
         line_t = max(2, round(3 * s))
@@ -342,6 +416,12 @@ class FrameLogic:
 
         if self.station_roi is not None:
             cv2.polylines(frame, [self.station_roi], True, COLOR_ROI, line_t)
+
+        if self.show_towels:
+            for x1, y1, x2, y2, cf, cl in self.towels:
+                cv2.rectangle(frame, (int(x1), int(y1)), (int(x2), int(y2)), COLOR_TOWEL, max(1, round(2 * s)))
+                cv2.putText(frame, f"{self.towel_names.get(int(cl), '?')} {cf:.2f}", (int(x1), int(y1) - 4),
+                            FONT, 0.55 * s, COLOR_TOWEL, max(1, round(1.5 * s)), cv2.LINE_AA)
 
         if self.show_skeleton:
             for t in self.tracks:
@@ -356,7 +436,7 @@ class FrameLogic:
                     if pt:
                         cv2.circle(frame, pt, max(2, round(4 * s)), (0, 0, 255) if i in WRISTS else (0, 255, 0), -1)
 
-        shown = {p["gid"] for p in persons}
+        shown = {p["gid"] for p in persons} | {p["gid"] for p in outside}
         for t in self.tracks:                              # tracked but without a P-ID yet ("? t5")
             if t["gid"] in shown or t.get("outside"):
                 continue
@@ -365,32 +445,39 @@ class FrameLogic:
             cv2.rectangle(frame, (x1, y1), (x2, y2), COLOR_TRACK, max(1, round(2 * s)))
             cv2.putText(frame, tag, (x1 + 4, y1 + round(26 * s)), FONT, fs, COLOR_TRACK, ft, cv2.LINE_AA)
 
-        n_act = n_idle = 0
+        counts = {"ACTIVE": 0, "IDLE": 0, "AWAY": 0}
         for p in persons:
             x1, y1, x2, y2 = map(int, p["box"])
             color, status = self._status_style(p["key"])
-            n_act += status == "ACTIVE"
-            n_idle += status == "IDLE"
-            label = f"{p['key']}  {status}"
+            counts[status] = counts.get(status, 0) + 1
             cv2.rectangle(frame, (x1, y1), (x2, y2), color, line_t, cv2.LINE_AA)
-            (tw, th), base = cv2.getTextSize(label, FONT, fs, ft)
-            bh = th + base + 2 * pad
-            top = y1 - bh if y1 - bh >= 0 else y1
-            cv2.rectangle(frame, (x1, top), (x1 + tw + 2 * pad, top + bh), color, -1)
-            cv2.putText(frame, label, (x1 + pad, top + pad + th), FONT, fs, (0, 0, 0), ft, cv2.LINE_AA)
-            if self.debug_motion:
-                m = p.get("motion")
-                txt = f"m={m:.2f}" if m is not None else "m=- (no pose)"
+            self._label(frame, x1, y1, f"{p['key']}  {status}", color, s, fs, ft, pad)
+            for q in p.get("touch_pts", []):               # wrist / hand on a towel: yellow ring
+                cv2.circle(frame, (int(q[0]), int(q[1])), max(6, round(12 * s)), (0, 255, 255), max(2, round(3 * s)))
+            st = self.state.get(p["key"])
+            if p.get("touch"):
+                txt = "on towel"
+            elif st is not None and st.last_touch is not None and st.status != IDLE:
+                txt = f"idle in {max(0.0, self.idle_confirm - (tv - st.last_touch)):.0f}s"
+            else:
+                txt = ""
+            if txt:
                 cv2.putText(frame, txt, (x1 + pad, y2 - pad), FONT, 0.8 * s, color, ft, cv2.LINE_AA)
-            if p.get("vm_text"):
-                cv2.putText(frame, p["vm_text"], (x1 + pad, y2 + round(28 * s)), FONT, 0.7 * s, (255, 255, 255), ft)
+
+        for p in outside:                                  # known operators outside the station ROI
+            x1, y1, x2, y2 = map(int, p["box"])
+            color, status = self._status_style(p["key"])
+            cv2.rectangle(frame, (x1, y1), (x2, y2), COLOR_AWAY, max(1, round(2 * s)), cv2.LINE_AA)
+            self._label(frame, x1, y1, f"{p['key']}  {'AWAY' if status == 'AWAY' else 'leaving'}",
+                        COLOR_AWAY, s, fs, ft, pad)
+        counts["AWAY"] = sum(1 for st in self.state.values() if st.status == AWAY)
 
         if self.overlay == "full":
             self.tracker.draw_debug(frame, self.tracks)
 
         # top-left panel: frame number / video time and the status counts
         lines = [f"Frame {self.frame_no}   t={self._vtime()}",
-                 f"ACTIVE {n_act}   IDLE {n_idle}   (motion thr {self.motion_thr})"]
+                 f"ACTIVE {counts['ACTIVE']}   IDLE {counts['IDLE']}   AWAY {counts['AWAY']}"]
         (_, th), base = cv2.getTextSize("Ag", FONT, fs, ft)
         lh = th + base + pad
         pw = max(cv2.getTextSize(t, FONT, fs, ft)[0][0] for t in lines) + 2 * pad

@@ -138,6 +138,9 @@ class PersonTracker:
         # Debug: also show people OUTSIDE the station ROI in the video (thin box + "(out)").
         # Default False = as before; inspection persons are always shown.
         self.show_outside_roi = bool(cfg.get("show_outside_roi", False))
+        # Set by the station logic: also return tracks OUTSIDE the ROI (flagged "outside") so a known
+        # operator who walked out of the station can be marked AWAY. They are not drawn as operators.
+        self.keep_outside = False
         print(f"[INFO] {camera_id}: tracking classes "
               f"{[f'{c}:{_names[c]}' for c in self.person_classes]}"
               + (f", non-operator {[_names[c] for c in sorted(self.non_operator_classes)]}"
@@ -491,7 +494,7 @@ class PersonTracker:
             inside = self.roi is None or self._in_roi(box)
             # Station logic only sees people inside the ROI - except inspection persons (always
             # shown with their P-ID, never bound to an operator) and, if enabled, everybody.
-            if not inside and not insp and not self.show_outside_roi:
+            if not inside and not insp and not (self.show_outside_roi or self.keep_outside):
                 continue
             visible.append(
                 {"gid": int(gid), "lid": int(lid), "state": state, "box": box,

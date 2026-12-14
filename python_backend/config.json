@@ -59,17 +59,22 @@
     "single_pass": false
   },
   "operator_status": {
-    "_note": "Pose WORKING/IDLE for every P-ID in the station ROI. Keypoints come from the tracker's yolo11s-pose inference (no second pose model). motion = how far elbows/wrists moved over motion_window_seconds, relative to the shoulders, in torso lengths.",
+    "_note": "Utilisation per P-ID. ACTIVE = a wrist (or the hand just beyond it) is on a towel / packed_towel box from towel_model. IDLE = no wrist on a towel for idle_confirm_seconds inside the station ROI. AWAY = seen outside the station ROI for away_confirm_seconds, or not seen for tracking.id_grace_seconds.",
+    "towel_model": "/home/pranav/pranav_mishra/module3_WLS_Pilot/python_backend/models/dec10_lt_welspun.pt",
+    "towel_classes": ["towel", "packed_towel"],
+    "towel_conf": 0.25,
+    "towel_imgsz": 960,
+    "towel_box_margin": 0.10,
+    "hand_extend": 0.35,
     "pose_kp_conf": 0.4,
-    "motion_keypoints": [7, 8, 9, 10],
-    "motion_window_seconds": 2.0,
-    "motion_threshold": 0.15,
-    "motion_min_samples": 5,
-    "idle_confirm_seconds": 5,
+    "idle_confirm_seconds": 10,
+    "away_confirm_seconds": 2,
+    "exit_margin_px": 250,
+    "exit_move_px": 80,
     "idle_reason": "Others",
     "overlay": "minimal",
     "show_skeleton": true,
-    "debug_motion": true
+    "show_towels": true
   },
   "face_blur": {
     "_note": "Blur heads in the output video (same method as Face_Blur/face_blur.py). Reuses the full-frame pose pass: no extra model.",
