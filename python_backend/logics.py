@@ -7,10 +7,15 @@ Station logic: operator utilisation = ACTIVE / IDLE / AWAY per P-ID.
   * Towels come from a second, small detector (operator_status.towel_model, classes towel / packed_towel).
   * ACTIVE = a wrist is on a towel: the wrist keypoint, or the hand point just beyond it (along the forearm),
     lies inside a towel / packed_towel box (slightly enlarged). ACTIVE is set at once.
+    Fallback when towels are hidden (occlusion) or not detected: hand movement. Elbows + wrists, relative to the
+    shoulders, moved at least motion_threshold x torso length within motion_window_seconds, with a wrist below
+    the shoulders (working at table height, not touching the face / waving) -> ACTIVE as well.
   * IDLE   = no wrist on a towel for idle_confirm_seconds (10 s) in a row while inside the station ROI.
   * AWAY   = the operator is seen OUTSIDE the station ROI (for away_confirm_seconds), or not seen at all for
              id_grace_seconds. The AWAY row starts when they left.
   * Optional (off by default): VideoMAE (videomae_service.py).
+  * Units (config "unit_count", unit_counter.py): towel detector + conveyor-belt pixel signal on belt_poly,
+    every unit is one row in unit_count (unit_count_db.add_count). Uses the same towel model instance.
 """
 import time
 from datetime import datetime
@@ -22,11 +27,13 @@ import torch
 from ultralytics import YOLO
 
 import operator_db
+import unit_count_db
 import videomae_service
 from config_utils import CONFIG, find_station_for_camera, get_shift_and_break, resolve_model_path
 from face_blur import FaceBlurrer
 from person_tracking import PersonTracker
 from track_people_osnet_frozen import pid_name as tp_name
+from unit_counter import BeltUnitCounter
 
 ACTIVE = "active_work"
 IDLE = "idle"
@@ -47,6 +54,8 @@ SKELETON = [(15, 13), (13, 11), (16, 14), (14, 12), (11, 12), (5, 11), (6, 12), 
             (7, 9), (8, 10), (1, 2), (0, 1), (0, 2), (1, 3), (2, 4), (3, 5), (4, 6)]
 WRISTS = (9, 10)
 ARMS = ((7, 9), (8, 10))        # (elbow, wrist) left / right
+SHOULDERS, HIPS = (5, 6), (11, 12)
+MOTION_KPTS = (7, 8, 9, 10)     # elbows + wrists
 
 _UNSET = object()
 
@@ -72,6 +81,9 @@ class OperatorState:
         self.last_seen_tv = None    # clock time (tv) last seen anywhere
         self.at_exit = False        # last seen walking at the edge of the station ROI / frame
         self.feet = []              # (tv, x, y) recent foot positions (walking check)
+        self.hist = []              # (tv, elbows/wrists relative to the shoulders, torso length) - hand movement
+        self.motion = None          # latest hand movement in torso lengths (None = not enough pose)
+        self.why = None             # what made the latest ACTIVE: "wrist on towel" / "hand movement"
 
 
 class FrameLogic:
@@ -96,6 +108,12 @@ class FrameLogic:
         self.towel_imgsz = cfg.get("towel_imgsz", 960)
         self.towel_margin = cfg.get("towel_box_margin", 0.10)   # enlarge each towel box by this share of its size
         self.hand_extend = cfg.get("hand_extend", 0.35)         # hand point = wrist + this x (wrist - elbow)
+        # Hand-movement fallback (towel hidden / not detected)
+        self.motion_on = bool(cfg.get("motion_fallback", True))
+        self.motion_thr = cfg.get("motion_threshold", 0.25)     # peak-to-peak movement / torso length
+        self.motion_window = cfg.get("motion_window_seconds", 2.0)
+        self.motion_min_samples = cfg.get("motion_min_samples", 5)
+        self.motion_below = cfg.get("motion_wrist_below_shoulder", True)
         self.overlay = str(cfg.get("overlay", "minimal")).lower()
         self.show_skeleton = bool(cfg.get("show_skeleton", True))
         self.show_towels = bool(cfg.get("show_towels", True))
@@ -142,11 +160,26 @@ class FrameLogic:
 
         print(f"[INFO] {camera_id}: utilisation per P-ID - ACTIVE = wrist on "
               f"{[names[c] for c in self.towel_classes]} (conf >= {self.towel_conf}), IDLE after "
-              f"{self.idle_confirm}s without, AWAY = outside the station ROI ({self.away_confirm}s) "
+              f"{self.idle_confirm}s without"
+              + (f" (or hand movement >= {self.motion_thr} x torso in {self.motion_window}s)" if self.motion_on else "")
+              + f", AWAY = outside the station ROI ({self.away_confirm}s) "
               f"or unseen {self.id_grace}s")
 
         self.vm = videomae_service.attach(camera_id, always_active_ops=[],
                                           fps_source=lambda: (self.tracker.frame_idx, self.tracker.fps))
+
+        # Unit counting on the conveyor belt (towel detector + belt pixel signal), see unit_counter.py.
+        # Same weights as the towel model above -> the loaded model is shared (one copy on the GPU).
+        self.units = None
+        ucfg = dict(CONFIG.get("unit_count", {}))
+        if ucfg.get("enabled", False):
+            upath = resolve_model_path(ucfg.get("model") or cfg["towel_model"])
+            ucfg["model"] = upath
+            shared = self.towel_model if upath == resolve_model_path(cfg["towel_model"]) else None
+            self.units = BeltUnitCounter(ucfg, self.device, self.half, fps=self.tracker.fps or 13.0, model=shared)
+            print(f"[INFO] {camera_id}: unit counting on the conveyor belt {self.units.c['belt_poly']} "
+                  f"(towel model {upath.split('/')[-1]}{' shared' if shared is not None else ''} "
+                  f"+ belt pixel signal)")
 
     # ---------------------------------------------------------------- main entry
     def process(self, frame, tracks=None):
@@ -175,6 +208,8 @@ class FrameLogic:
             self.vm.fuse(persons, now)
 
         self._update_operators(persons, outside, now, tv)
+        if self.units is not None:
+            self._count_units(frame)                     # clean frame: before blur / drawing
         t1 = time.time()
 
         if self.face_blur.enabled:
@@ -191,7 +226,45 @@ class FrameLogic:
         return frame
 
     def on_stream_gap(self):
-        """The stream dropped: P-IDs are kept (the same people come back after a reconnect)."""
+        """The stream dropped: P-IDs are kept (the same people come back after a reconnect). The packs that were
+        on the belt are forgotten (the unit total of the shift is kept)."""
+        if self.units is not None:
+            self.units.reset_motion()
+
+    # ---------------------------------------------------------------- units
+    def _count_units(self, frame):
+        self.units.fps = float(self.tracker.fps or 13.0)
+        try:
+            people = getattr(self.tracks, "all_kpts", None)   # everybody, also outside the station ROI
+            people = [{"kpts": k} for k in people] if people is not None else self.tracks
+            new = self.units.update(frame, self.frame_no, people)
+        except Exception as e:  # noqa: BLE001
+            print(f"[ERROR] {self.camera_id}: unit counter failed: {e}")
+            return
+        if not new:
+            return
+        now_dt = datetime.now()
+        shift, brk = get_shift_and_break(self.line, now_dt)
+        info = {
+            "line_id": self.line_id,
+            "product_name": self.line.get("product_name"),
+            "shift_id": shift["shift_id"] if shift else None,
+            "shift_timings": shift["timings"] if shift else None,
+            "break_name": brk["break_name"] if brk else None,
+            "break_timings": brk["timings"] if brk else None,
+            "operation": self.station.get("operation"),
+            "station_name": self.station.get("station_name"),
+            "cam_id": _cam_number(self.camera_id),
+            "plant": CONFIG.get("plant"),
+        }
+        first = self.units.total - len(new) + 1
+        for k, u in enumerate(new):
+            print(f"[UNIT] {self.camera_id} frame={self.frame_no:06d} t={self._vtime()} unit #{first + k} "
+                  f"(on belt from frame {u['frame']}, {u['source']}, {u['conf']})", flush=True)
+        try:
+            unit_count_db.add_count(info, len(new), now_dt)
+        except Exception as e:  # noqa: BLE001
+            print(f"[ERROR] unit_count write failed: {e}")
 
     def reset_identities(self):
         """Forget all P-IDs. Open status rows are closed first (the same P-ID may be a different person next)."""
@@ -220,6 +293,8 @@ class FrameLogic:
             print(f"[BIND] {self.camera_id}: shift {self._shift_id} -> {sid}")
             self._shift_id = sid
             self.reset_identities()
+            if self.units is not None:
+                self.units.reset_all()                   # the on-screen total starts again (DB rows stay)
 
     # ---------------------------------------------------------------- towels + wrists
     def _detect_towels(self, frame):
@@ -259,6 +334,50 @@ class FrameLogic:
                 hits.append(q)
         return bool(hits), hits
 
+    # ---------------------------------------------------------------- hand movement (fallback)
+    def _hand_moving(self, st, p, tv):
+        """True when the hands are working although no towel is seen under them: elbows / wrists, relative to
+        the shoulder midpoint (so walking or swaying does not count), moved >= motion_threshold x torso length
+        (peak-to-peak) in the last motion_window_seconds, and a visible wrist is below the shoulders now."""
+        kp = p.get("kpts")
+        below = False
+        if kp is not None:
+            kp = np.asarray(kp, np.float32)
+            ok = kp[:, 2] >= self.kp_conf
+            sh = [kp[i, :2] for i in SHOULDERS if ok[i]]
+            if sh:
+                ref = np.mean(sh, axis=0)
+                torsos = [np.hypot(*(kp[s, :2] - kp[h, :2])) for s, h in zip(SHOULDERS, HIPS) if ok[s] and ok[h]]
+                x1, y1, x2, y2 = p["box"]
+                torso = float(np.mean(torsos)) if torsos else 0.35 * float(y2 - y1)
+                rel = np.full((len(MOTION_KPTS), 2), np.nan, np.float32)
+                for j, k in enumerate(MOTION_KPTS):
+                    if ok[k]:
+                        rel[j] = kp[k, :2] - ref
+                if not np.isnan(rel).all() and torso > 1:
+                    st.hist.append((tv, rel, torso))
+                below = any(ok[w] and kp[w, 1] > ref[1] for w in WRISTS)
+        while st.hist and tv - st.hist[0][0] > self.motion_window:
+            st.hist.pop(0)
+        if len(st.hist) < self.motion_min_samples:
+            st.motion = None
+            return False
+        rels = np.stack([h[1] for h in st.hist])              # (T, J, 2)
+        torso = float(np.median([h[2] for h in st.hist]))
+        best = 0.0
+        for j in range(rels.shape[1]):
+            pts = rels[:, j]
+            pts = pts[~np.isnan(pts).any(axis=1)]
+            if len(pts) < self.motion_min_samples:
+                continue
+            # 3-sample median, then the 10-90 % range: one keypoint jumping for a frame (occluded arm) is not
+            # movement; a hand really travelling across the table is
+            sm = np.stack([np.median(pts[max(0, i - 1):i + 2], axis=0) for i in range(len(pts))])
+            lo, hi = np.percentile(sm, 10, axis=0), np.percentile(sm, 90, axis=0)
+            best = max(best, float((hi - lo).max()))
+        st.motion = best / torso
+        return st.motion >= self.motion_thr and (below or not self.motion_below)
+
     # ---------------------------------------------------------------- active / idle / away
     def _at_exit(self, st, box, tv):
         """Walking out: the box touches the frame border, or the feet are within exit_margin_px of the station
@@ -293,7 +412,10 @@ class FrameLogic:
             st.at_exit = self._at_exit(st, p["box"], tv)
             st.outside_since = None
             st.touch = p["touch"]
-            active = p["touch"]
+            moving = self._hand_moving(st, p, tv) if self.motion_on else False
+            p["moving"] = moving
+            active = p["touch"] or moving
+            why = "wrist on towel" if p["touch"] else "hand movement"
             if st.present_tv is None:                        # (re)entered the station ROI
                 st.present_tv = tv
                 if st.last_touch is None or st.status in (None, AWAY):
@@ -302,6 +424,7 @@ class FrameLogic:
                 active = self.vm.combine(p, active, now)
             if active:
                 st.last_touch = tv
+                st.why = why
                 if st.status != ACTIVE:
                     self._commit(key, st, ACTIVE, now)
                 continue
@@ -318,6 +441,7 @@ class FrameLogic:
             st.present_since = None
             st.present_tv = None
             st.touch = False
+            st.hist, st.motion = [], None
             if st.outside_since is None:
                 st.outside_since = (tv, now)
             if st.status not in (None, AWAY) and tv - st.outside_since[0] >= self.away_confirm:
@@ -329,6 +453,7 @@ class FrameLogic:
             st.present_since = None
             st.present_tv = None
             st.touch = False
+            st.hist, st.motion = [], None
             if st.last_seen is None or st.status in (None, AWAY):
                 continue
             walked_out = st.at_exit and st.last_seen_tv is not None and tv - st.last_seen_tv >= self.away_confirm
@@ -339,8 +464,9 @@ class FrameLogic:
     def _commit(self, key, st, state, start_ts):
         if st.since is not None:
             start_ts = max(start_ts, st.since)
-        why = ("wrist on towel" if state == ACTIVE else
-               f"no wrist on towel for {self.idle_confirm}s" if state == IDLE else
+        why = ((st.why or "wrist on towel") if state == ACTIVE else
+               f"no wrist on towel{' / hand movement' if self.motion_on else ''} for {self.idle_confirm}s"
+               if state == IDLE else
                "outside station ROI" if st.outside_since is not None else getattr(st, "away_why", "not seen"))
         print(f"[STATUS] {self.camera_id} frame={self.frame_no:06d} t={self._vtime()} {key}: "
               f"{st.status} -> {state} ({why})", flush=True)
@@ -457,6 +583,8 @@ class FrameLogic:
             st = self.state.get(p["key"])
             if p.get("touch"):
                 txt = "on towel"
+            elif p.get("moving"):
+                txt = "hands moving"
             elif st is not None and st.last_touch is not None and st.status != IDLE:
                 txt = f"idle in {max(0.0, self.idle_confirm - (tv - st.last_touch)):.0f}s"
             else:
@@ -475,9 +603,14 @@ class FrameLogic:
         if self.overlay == "full":
             self.tracker.draw_debug(frame, self.tracks)
 
+        if self.units is not None:
+            self.units.draw(frame)
+
         # top-left panel: frame number / video time and the status counts
         lines = [f"Frame {self.frame_no}   t={self._vtime()}",
                  f"ACTIVE {counts['ACTIVE']}   IDLE {counts['IDLE']}   AWAY {counts['AWAY']}"]
+        if self.units is not None:
+            lines.append(f"UNITS {self.units.total}" + ("   BELT STOPPED" if self.units.belt_stopped else ""))
         (_, th), base = cv2.getTextSize("Ag", FONT, fs, ft)
         lh = th + base + pad
         pw = max(cv2.getTextSize(t, FONT, fs, ft)[0][0] for t in lines) + 2 * pad

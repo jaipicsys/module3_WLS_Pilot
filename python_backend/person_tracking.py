@@ -84,8 +84,11 @@ def _resolve_classes(spec, default, names):
 class TrackList(list):
     """The tracks of ONE frame (a normal list). In single-pass mode (tracking.single_pass) .objects holds the
     non-person detections of the SAME frame as (xyxy, cls, conf) numpy arrays, so the station logic does not
-    run the detector a second time. None = not available (two-pass mode): the logic runs its own detector."""
+    run the detector a second time. None = not available (two-pass mode): the logic runs its own detector.
+    .all_kpts holds the keypoints (N, 17, 3) of EVERY detected person, also those outside the station ROI
+    (the unit counter uses them to see a person leaning over the conveyor belt)."""
     objects = None
+    all_kpts = None
 
 
 class PersonTracker:
@@ -505,6 +508,7 @@ class PersonTracker:
         self._debug_tracks = visible
         out = TrackList(visible)
         out.objects = objects
+        out.all_kpts = [k for k in kpts if k is not None]
         return out
 
     # ------------------------------------------------------------------ #

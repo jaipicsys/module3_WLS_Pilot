@@ -66,6 +66,11 @@
     "towel_imgsz": 960,
     "towel_box_margin": 0.10,
     "hand_extend": 0.35,
+    "motion_fallback": true,
+    "motion_threshold": 0.25,
+    "motion_window_seconds": 2.0,
+    "motion_min_samples": 5,
+    "motion_wrist_below_shoulder": true,
     "pose_kp_conf": 0.4,
     "idle_confirm_seconds": 10,
     "away_confirm_seconds": 2,
@@ -75,6 +80,21 @@
     "overlay": "minimal",
     "show_skeleton": true,
     "show_towels": true
+  },
+  "unit_count": {
+    "_note": "Units on the conveyor belt (unit_counter.py). Towel detector boxes on belt_poly are tracked (1 track = 1 unit); the belt pixel signal counts packs the detector missed. belt_poly / belt_box in full-resolution pixels (2688x1520). Unlisted keys use the defaults in unit_counter.py.",
+    "enabled": true,
+    "model": "/home/pranav/pranav_mishra/module3_WLS_Pilot/python_backend/models/dec10_lt_welspun.pt",
+    "classes": ["towel", "packed_towel"],
+    "imgsz": 640,
+    "det_conf": 0.15,
+    "belt_poly": [[330, 1225], [490, 1215], [490, 1340], [390, 1350], [340, 1290]],
+    "belt_box": [300, 1200, 500, 1360],
+    "confirm_conf": 0.35,
+    "sure_conf": 0.55,
+    "on_thr": 0.10,
+    "off_thr": 0.03,
+    "belt_stop_s": 5.0
   },
   "face_blur": {
     "_note": "Blur heads in the output video (same method as Face_Blur/face_blur.py). Reuses the full-frame pose pass: no extra model.",
