@@ -429,7 +429,8 @@ class GlobalIDManager:
         if p.frozen or self.a.gallery_mode != "frozen":
             return
         n = len(p.gallery)
-        if n >= self.a.gallery_size or (p.frames_seen >= self.a.learn_s * self.fps and n >= self.a.learn_min):
+        full = n >= self.a.gallery_size and getattr(self.a, "freeze_when_full", True)
+        if full or (p.frames_seen >= self.a.learn_s * self.fps and n >= self.a.learn_min):
             p.frozen = True
             p.last_refresh = frame_idx
             self.log(frame_idx, f"GALLERY FROZEN {self.name(p.gid)}: {n} samples after {p.frames_seen / self.fps:.0f}s seen")
@@ -786,6 +787,24 @@ class GlobalIDManager:
                             self.log(frame_idx, f"HOLD track {local_ids[i]}: {self.name(p.gid)} was away {gap_now:.0f}s and "
                                                 f"the match {app:.2f} is ambiguous (next best {second:.2f}) - not given")
                         continue
+                # Borderline relink: in a crowd of look-alikes (same uniform) a match just under the limit
+                # is often somebody else. A match weaker than relink_strong must beat the second-best ID by
+                # relink_margin. An ID younger than verify_after_s is not verified yet (a wrong relink there is
+                # never corrected and its gallery learns the wrong person), so it needs a strong match.
+                if (p.group == 0 and self.a.relink_strong > 0 and p.gid != pend.was_gid
+                        and app > min(self.a.relink_strong, self.a.young_strong)):
+                    young = (p.frames_seen < self.a.verify_after_s * self.fps and app > self.a.young_strong)
+                    second = min((d for g_, d in all_d.items() if g_ != p.gid), default=9.0)
+                    unclear = app > self.a.relink_strong and second - app < self.a.relink_margin
+                    if young or unclear:
+                        if ("b", p.gid) not in pend.held:
+                            pend.held.add(("b", p.gid))
+                            why_ = (f"{self.name(p.gid)} is only {p.frames_seen / self.fps:.0f}s old" if young
+                                    else f"next best is {second:.2f}")
+                            self.log(frame_idx, f"HOLD track {local_ids[i]}: borderline match {app:.2f} to "
+                                                f"{self.name(p.gid)} and {why_} (needs <= {self.a.young_strong if young else self.a.relink_strong:.2f}"
+                                                f"{'' if young else f' or a {self.a.relink_margin:.2f} lead'}) - not given")
+                        continue
                 if p.gid != pend.was_gid and occupied_best < app - self.a.rank_margin:
                     continue  # someone already on screen looks more like this track -> ambiguous
                 prior, gap_s = self._prior(p, pend.first_box, frame_idx)
@@ -813,8 +832,20 @@ class GlobalIDManager:
                 out[i] = (lid, p.gid, "relinked", app)
                 continue
             near = nearest_all[r]
+            near_new = near
+            if self.a.new_id_covis and near and pend.frames >= self.a.new_id_covis_s * self.fps:
+                # (only after new_id_covis_s: a returning person in an unusual pose - bent over - can read
+                # far from their own ID for a moment; waiting lets the relink above find them first)
+                # Seen on screen together with (and far from) a person whose current track fits its ID
+                # well: this track cannot be that person, so that look-alike does not block a NEW ID.
+                def _other(g_, d_):
+                    q_ = self.people[g_]
+                    hf_ = self.holder_fit(q_)
+                    return (q_.local_id is not None and pend.apart.get(g_, 0) >= self.a.apart_frames
+                            and hf_ is not None and hf_ <= d_ + self.a.apart_fit_margin)
+                near_new = [(g_, d_) for g_, d_ in near if not _other(g_, d_)]
             if (not self.full_for(pend.group) and pend.was_gid is None
-                    and (not near or near[0][1] > self.a.new_id_min_dist)):
+                    and (not near_new or near_new[0][1] > self.a.new_id_min_dist)):
                 del self.pending[lid]
                 p = self.new_person(pend, boxes[i], frame_idx)
                 self.bind(p, lid, boxes[i], frame_idx)
@@ -1381,6 +1412,19 @@ def parse_args():
                     help="... a match at or below this distance is always clear enough")
     ap.add_argument("--long-gap-margin", type=float, default=0.06,
                     help="... otherwise it must beat the second-best ID by at least this much")
+    ap.add_argument("--relink-strong", type=float, default=0.12,
+                    help="a relink weaker than this must beat the second-best ID by relink-margin (0 = off)")
+    ap.add_argument("--young-strong", type=float, default=0.16,
+                    help="an ID seen less than verify_after_s (not verified yet) is only given at or below this")
+    ap.add_argument("--relink-margin", type=float, default=0.04,
+                    help="... clear winner = beats the second-best ID by at least this much")
+    ap.add_argument("--freeze-when-full", type=lambda v: str(v).lower() in ("1", "true", "yes"), default=False,
+                    help="frozen mode: also freeze when the gallery is full (old behaviour); False = learn for the "
+                         "whole learn_s, replacing the most redundant samples")
+    ap.add_argument("--new-id-covis", type=lambda v: str(v).lower() in ("1", "true", "yes"), default=True,
+                    help="a track seen far apart from a look-alike's well-fitting track may get a NEW ID")
+    ap.add_argument("--new-id-covis-s", type=float, default=4.0,
+                    help="... only after the track was seen this many seconds")
     ap.add_argument("--apart-frames", type=int, default=5,
                     help="a track seen this many frames on screen far from person P (not overlapping) "
                          "can never take P's ID when P is hidden briefly (0 = off)")

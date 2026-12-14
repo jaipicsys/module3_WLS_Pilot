@@ -239,7 +239,7 @@ class CameraWorker:
 
             # Forget the closed rows, so after a reconnect each operator
             # starts a fresh row instead of editing an old one.
-            self.logic.state = {oid: OperatorState() for oid in self.logic.ops}
+            self.logic.state = {}
 
             if closed:
                 print(
@@ -288,6 +288,7 @@ class CameraWorker:
                 source_fps = cap.get(cv2.CAP_PROP_FPS)
                 self.logic.tracker.set_source_fps(source_fps)
                 lockstep = isinstance(cap, FileReader)       # "every_frame" file mode only
+                self.logic.clock = "video" if lockstep else "wall"   # pose timing follows the video in file tests
                 file_src = getattr(cap, "is_file", False)    # a video file (never True for RTSP)
                 if self.recorder is not None and hasattr(self.recorder, "configure"):
                     # VIDEO FILES only. every_frame file test: write EVERY frame at the source fps.

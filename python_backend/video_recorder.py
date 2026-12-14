@@ -1,6 +1,8 @@
 import atexit
 import os
+import shutil
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -39,6 +41,56 @@ def _install_sigterm_close():
 _install_sigterm_close()
 
 
+class FFmpegWriter:
+    """H.264 writer: every frame is piped as raw pixels to ffmpeg, which compresses it (OpenCV's own
+    writer cannot make H.264 here). Same interface as cv2.VideoWriter (write / release / isOpened).
+    Frames are never dropped: if ffmpeg is momentarily slower, write() simply waits for it.
+    Fragmented MP4: the file stays playable even if the app is killed before release()."""
+
+    def __init__(self, path, fps, size, encoder="libx264", crf=23, preset="veryfast"):
+        w, h = size
+        cmd = [shutil.which("ffmpeg") or "ffmpeg", "-loglevel", "error", "-y",
+               "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-r", f"{fps:g}", "-i", "-",
+               "-c:v", encoder]
+        if encoder == "libx264":
+            cmd += ["-preset", preset, "-crf", str(crf)]
+        else:                                   # e.g. h264_nvenc (GPU)
+            cmd += ["-preset", "p4", "-cq", str(crf)]
+        cmd += ["-pix_fmt", "yuv420p", "-movflags", "+frag_keyframe+empty_moov+default_base_moof", path]
+        self.path = path
+        try:
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        except OSError as exc:
+            print(f"[ERROR] ffmpeg not available: {exc}")
+            self.proc = None
+
+    def isOpened(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def write(self, frame):
+        if self.proc is None:
+            return
+        try:
+            self.proc.stdin.write(frame.tobytes())
+        except (BrokenPipeError, ValueError):
+            err = self.proc.stderr.read().decode(errors="replace").strip() if self.proc.stderr else ""
+            print(f"[ERROR] ffmpeg stopped while writing {self.path}: {err}")
+            self.proc = None
+
+    def release(self):
+        if self.proc is None:
+            return
+        try:
+            self.proc.stdin.close()
+            err = self.proc.stderr.read().decode(errors="replace").strip()
+            if self.proc.wait(timeout=120) != 0:
+                print(f"[ERROR] ffmpeg failed for {self.path}: {err}")
+        except Exception as exc:  # noqa: BLE001
+            print(f"[ERROR] closing ffmpeg for {self.path}: {exc}")
+            self.proc.kill()
+        self.proc = None
+
+
 class VideoRecorder:
     """Writes annotated frames to rolling video segments for one camera."""
 
@@ -50,6 +102,15 @@ class VideoRecorder:
         self.segment_seconds = CONFIG.get("record_segment_minutes", 10) * 60
         self.codec = CONFIG.get("record_codec", "MJPG")
         self.ext = CONFIG.get("record_ext", "avi")
+        # record_codec "h264": compressed with ffmpeg (~15x smaller than MJPG, same frames and drawings).
+        # record_h264_encoder: "libx264" (CPU, default) or "h264_nvenc" (NVIDIA GPU); record_h264_crf: quality,
+        # lower = better / bigger (18 visually lossless, 23 default, 28 small).
+        self.h264 = str(self.codec).lower() in ("h264", "x264", "avc")
+        self.h264_encoder = CONFIG.get("record_h264_encoder", "libx264")
+        self.h264_crf = CONFIG.get("record_h264_crf", 23)
+        if self.h264 and not shutil.which("ffmpeg"):
+            print(f"[WARNING] {camera_id}: record_codec h264 needs ffmpeg, which is not installed - using MJPG .avi")
+            self.h264, self.codec, self.ext = False, "MJPG", "avi"
         self.retention_days = CONFIG.get("record_retention_days", 7)
         # DEFAULT (both False) = the ORIGINAL behaviour: at most one frame per 1/record_fps seconds,
         # segments rotate by clock time. Nothing below changes RTSP recordings unless you switch it on.
@@ -161,9 +222,12 @@ class VideoRecorder:
         name = f"{self.camera_id}_{datetime.now():%Y%m%d_%H%M%S}.{self.ext}"
         path = os.path.join(self.out_dir, name)
 
-        writer = cv2.VideoWriter(
-            path, cv2.VideoWriter_fourcc(*self.codec), self.fps, (w, h)
-        )
+        if self.h264:
+            writer = FFmpegWriter(path, self.fps, (w, h), self.h264_encoder, self.h264_crf)
+        else:
+            writer = cv2.VideoWriter(
+                path, cv2.VideoWriter_fourcc(*self.codec), self.fps, (w, h)
+            )
 
         if not writer.isOpened():
             print(f"[ERROR] {self.camera_id}: cannot open video writer: {path}")
